@@ -26,6 +26,16 @@ export type MotionObservation = {
   rightHip: Point;
   leftKnee: Point;
   rightKnee: Point;
+  /** Metric MediaPipe world landmarks, when available. Kept separate from
+   * image-normalized points so video geometry and camera depth cannot be mixed. */
+  leftShoulderWorld?: Point;
+  rightShoulderWorld?: Point;
+  leftWristWorld?: Point;
+  rightWristWorld?: Point;
+  leftHipWorld?: Point;
+  rightHipWorld?: Point;
+  leftKneeWorld?: Point;
+  rightKneeWorld?: Point;
   ball: Point | null;
   ballSource?: "detected" | "color" | "motion" | "interpolated" | "missing";
   /** True for a measurement accepted on this frame, false for tracker prediction or absence. */

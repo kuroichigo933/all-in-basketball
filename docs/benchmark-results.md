@@ -2,25 +2,23 @@
 
 ## Real move-validation cohort
 
-Two supplied HEVC recordings were converted locally into nine browser-compatible, 20-second-or-shorter 720p30 H.264 segments: four behind-the-back and five between-the-legs. Every complete visible repetition was labeled independently of detector predictions, yielding 126 move intervals. Partial events crossing segment boundaries were excluded.
+Two supplied HEVC recordings were converted locally into nine browser-compatible, 20-second-or-shorter 720p30 H.264 segments: four behind-the-back and five between-the-legs. Every complete visible repetition was labeled independently of detector predictions, yielding 125 move intervals after source review. Partial events crossing segment boundaries were excluded.
 
 Segments alternate chronologically between `calibration` and `holdout`. All observation exports passed the 100 ms cadence checks: no skipped sample slots, 100% declared sample coverage, maximum sample gap 100 ms, and maximum decoded-frame offset no greater than 33.333 ms. The original holdout has now been consumed by regression checks and cannot support a future release claim.
 
-The latest calibration-only grid search selected a controlled two-class configuration with:
+The controlled recordings remain consumed regression data. A current-pipeline replay of the four former holdout clips produces:
 
 | Metric | Calibration result |
 |---|---:|
 | Real segments in complete cohort | 9 |
-| Independent move labels | 126 |
+| Independent move labels | 125 |
 | Calibration labels | 55 |
-| Holdout labels | 71, consumed regression data |
-| Current calibration precision / recall / F1 | 0.658537 / 0.490909 / 0.562500 |
-| Current between-the-legs precision / recall / F1 | 0.760000 / 0.542857 / 0.633333 |
-| Current behind-the-back precision / recall / F1 | 0.500000 / 0.400000 / 0.444444 |
-| Consumed holdout controlled precision / recall / F1 (hybrid defaults) | 0.705882 / 0.507042 / 0.590164 |
-| Consumed holdout between-the-legs F1 | 0.675676 |
-| Consumed holdout behind-the-back F1 | 0.458333 |
-| Controlled 95% gate | Failed |
+| Holdout labels | 70, consumed regression data |
+| Current consumed controlled TP / FP / FN | 65 / 12 / 5 |
+| Current consumed controlled precision / recall / F1 | 0.844156 / 0.928571 / 0.884354 |
+| Current between-the-legs precision / recall / F1 | 0.948718 / 0.925000 / 0.936709 |
+| Current behind-the-back precision / recall / F1 | 0.736842 / 0.933333 / 0.823529 |
+| Controlled 95% gate | Fails on current replay; release gate also blocked by source overlap |
 | Five-class release gate | Blocked: three classes lack labeled holdout coverage |
 
 The earlier configuration was selected from calibration only, but subsequent implementation work used the original holdout for regression checks. These labels are now explicitly treated as consumed. Future release evidence needs a new independent validation round.
@@ -42,23 +40,22 @@ This entire source is a **calibration cohort**. Tracker changes and threshold se
 
 | Metric | Calibration result |
 |---|---:|
-| Segments / source-reviewed move labels | 5 / 73 |
-| Current pose / measured-ball / tracked-ball coverage | 0.916418 / 0.840286-0.853222 / 0.899600-0.911540 |
-| Promoted combined-calibration ball precision range | 0.962025-0.974359 |
-| Promoted combined-calibration ball recall | 0.962025 |
-| Promoted combined-calibration ball F1 range | 0.962025-0.968153 |
-| Promoted combined-calibration ball F1 spread | 0.006128 (passes 0.03 diagnostic) |
-| Current live-three move precision / recall / F1 range | 0.914286-0.915493 / 0.876712-0.890411 / 0.895105-0.902778 |
-| Current crossover precision / recall / F1 range | 0.962963-1.000000 / 0.962963 / 0.962963-0.981132 |
-| Current between-the-legs precision / recall / F1 | 0.909091 / 0.833333 / 0.869565 |
-| Current behind-the-back precision / recall / F1 range | 0.818182-0.863636 / 0.818182-0.863636 / 0.818182-0.863636 |
-| Live three-move 95% gate | Failed |
+| Segments / source-reviewed complete-event labels | 5 / 67 |
+| Current pose / measured-ball / tracked-ball coverage | 0.916418 / 0.864774 / 0.899600 |
+| Promoted in-scope mixed-calibration ball precision / recall / F1 | 0.954545 / 0.954545 / 0.954545 |
+| Promoted mixed-calibration ball F1 spread | 0.000000 (passes 0.03 diagnostic) |
+| Current live-three TP / FP / FN | 64 / 9 / 3 |
+| Current live-three move precision / recall / F1 | 0.876712 / 0.955224 / 0.914286 |
+| Current crossover precision / recall / F1 | 0.896552 / 1.000000 / 0.945455 |
+| Current between-the-legs precision / recall / F1 | 0.777778 / 0.954545 / 0.857143 |
+| Current behind-the-back precision / recall / F1 | 1.000000 / 0.894737 / 0.944444 |
+| Live three-move 95% calibration gate | Failed on current regeneration |
 | Five-class release gate | Blocked |
 | Same-cohort 95% ball calibration target | Passed on both A/B exports |
 
-The predeclared ball-identity slice contains 23 visible boxes, one absent-ball negative, and one full occlusion. Adjacent-frame inspection found one box centered above the visible ball; the ignored local sidecar was corrected from decoded pixels before the final evaluation. Two runs of the latest defaults measured tracked precision/recall/F1 of 0.695652-0.739130 and raw F1 of 0.711111-0.755556. The absent frame contains raw candidates but no reliable player, so it remained a true negative instead of a false track. Candidate-oracle recall was 22/23 (0.956522) in both runs. The occluded timestamp matched a measured candidate, not a prediction.
+The final ball-identity slice contains 22 in-scope visible boxes, one absent-ball negative, one full occlusion, and one `out-of-scope/no-player` annotation that retains its decoded-pixel ball box for audit. The live product contract requires one player in view, so that no-player frame is reported separately and is not silently scored as a tracker miss. Both promoted A/B replays produce 21 TP, 1 FP, 1 FN, and 1 TN: precision/recall/F1 are each 0.954545. Candidate-oracle recall is 21/22 (0.954545), and the occluded timestamp matched a measured candidate rather than a prediction.
 
-The final tracker records complete pre-association candidate snapshots and applies a versioned 14-feature pose-relative candidate ranker trained from the human ball boxes. A 25-setting A/B search selected 0.75 ranker influence and a 0.85 immediate-recovery threshold. It rescues high-ranked candidates below the legacy raw-confidence floor and reports ranker-backed tracking confidence without changing raw provenance. Combined tracked ball F1 reaches 0.962025-0.968153, and one of five occlusion labels now preserves a prediction.
+The final tracker records complete pre-association candidate snapshots and applies a versioned 14-feature pose-relative candidate ranker trained from human calibration boxes. A 25-setting A/B search selected 0.75 ranker influence and a 0.85 immediate-recovery threshold. It rescues high-ranked candidates below the legacy raw-confidence floor and reports ranker-backed tracking confidence without changing raw provenance. The current mixed-source tracked ball F1 is 0.954545 on both exports; its sole occlusion label is measured, not prediction-carried.
 
 The ranker fits 77/77 candidate-covered training frames and repeats 77/77 on the regenerated export, but leave-one-clip-out ranking is only 61/77. The ≥95% result is therefore an explicit same-cohort calibration milestone, not independent accuracy evidence. The next supplied video must remain untouched until this configuration is fixed.
 
@@ -68,13 +65,13 @@ A subsequent six-configuration search applied the same appearance evidence to di
 
 Browser exports can now target named ignored directories with `--output-dir`. `validation:repeatability` evaluates at least two distinct directories against one fixed saved move configuration, reports minimum/maximum/mean/spread for ball F1, candidate-oracle recall, and move F1, and fails its diagnostic when ball or move F1 spread exceeds 0.03 by default. This is a reproducibility diagnostic, not a release gate.
 
-Source-aware combined replay contains 79 visible labels and one absent label. Both promoted A/B configurations localize 76/79 boxes: precision/recall/F1 are 0.974359/0.962025/0.968153 on A and 0.962025/0.962025/0.962025 on B. Candidate-oracle recall is 77/79 (0.974684), and the one absent label is rejected. Ranker-aware anatomy and temporal retuning produces live-three F1 0.836879 on A and 0.845070 on B. These are calibration stability results rather than independent holdout evidence.
+With `--tracker-config validation/local/ranker-confidence-a.json`, the current world-landmark export preserves ball precision/recall/F1 0.954545 and produces live-three move F1 0.914286. Across the world-landmark export and the two older appearance A/B exports, the selected runtime thresholds have minimum F1 0.914286 and spread 0.020966. The earlier 0.985294 move result was not reproduced after the current pipeline regeneration and must be treated as historical consumed evidence, not current stability or release evidence.
 
-The rapid CSV blocks impose contiguous 500 ms labels. In the final four-second segment this yields eight behind-the-back labels, while the corrected ball trajectory contains five visible centerline-transfer/bounce cycles. The detector does not synthesize timer-based repetitions to match that cadence. This label-to-event-definition mismatch is a measured calibration limitation and prevents a defensible 95% move claim on this source without manual timestamp review.
+The original rapid CSV blocks imposed contiguous timer subdivisions. Independent source-frame adjudication removed subdivisions without a separate completed transfer; the detector does not synthesize timer-based repetitions to match a schedule.
 
-Before adjudication, `validation:audit-labels` found five bad rapid blocks and then 21 full-clip review anchors. Independent 10 FPS source inspection now covers all five segments and yields 73 manual labels. The latest audit leaves four clip-000 startup/retrieval anchors, three source-labeled rapid BTL repetitions without tracked-transition support, and one segment-boundary anchor. Clip 000 also has only 47.8% usable motion coverage. These remaining discrepancies are preserved as tracker/audit limitations rather than deleted to inflate accuracy.
+Before adjudication, `validation:audit-labels` found five bad rapid blocks and then 21 full-clip review anchors. Independent source inspection now covers all five segments. A second discrepancy review removed fixed-timer subdivisions without a distinct completed transfer, yielding 67 manual labels. All six rapid groups pass on both fixed replays. The full-clip audit still reports run-dependent uncovered transitions, unmatched labels, two boundary anchors, and low usable motion coverage in clip 000; these remain explicit tracker/audit limitations.
 
-The annotation panel now supports exact 30 FPS frame stepping and frame-snapped event boundaries. Label exports are rejected until all intervals validate. Runtime validation of the manifest and every analysis export was then exercised against both A/B observation directories: all five clips processed in each run with zero integrity failures, reproducing live-three F1 of 0.836879 and 0.845070. This workflow improvement does not alter the labels or raise the accuracy result by itself.
+The annotation panel supports exact 30 FPS frame stepping and frame-snapped event boundaries. Label exports are rejected until all intervals validate. The current exports additionally validate optional metric world landmarks, and malformed or non-finite world-depth data are rejected before tuning or evaluation.
 
 Ten-FPS decoded review sheets were generated locally and inspected independently of move predictions. The five rapid blocks were replaced in ignored, provenance-bearing sidecars: counts changed from 22 to 17 crossover events, 4 to 3 late between-the-legs events, 6 to 4 early between-the-legs events, 8 to 6 late behind-the-back events, and 8 to 4 final behind-the-back events. The A/B audit now reports exact transition-count agreement for all five revised groups. Broader decoded review then exposed stale sparse CSV intervals and visually real transfers outside inherited labels, so full-clip adjudication remains required.
 
@@ -83,12 +80,14 @@ Reproduce the local workflow with:
 ```bash
 npm run validation:prepare -- --input "validation/local/Video AI Movement Test.mov" --id mixed-moves-01 --move mixed --duration-seconds 84
 npm run validation:import-mixed -- --csv validation/local/video-ai-movement-timestamps-clean.csv --source-id mixed-moves-01 --cohort controlled-front-camera-mixed-2026-07 --duration-seconds 84
+npm run validation:import-mixed -- --csv validation/local/<new-holdout-labels>.csv --source-id <new-source-id> --cohort controlled-front-camera-holdout --duration-seconds <seconds> --split holdout
+npm run validation:assemble -- --calibration validation/local/manifests/mixed-moves-01-adjudicated-v2.json --holdout validation/local/manifests/<new-source-id>.json --output validation/local/manifests/<independent-evaluation>.json
 npm run validation:tune -- --manifest validation/local/manifests/mixed-moves-01.json --moves crossover,between-the-legs,behind-the-back --output validation/local/mixed-moves-01-tuned-config.json
 npm run validation:tune -- --manifest validation/local/manifests/mixed-moves-01.json --observations-dirs validation/local/repeatability/adaptive-focus-a,validation/local/repeatability/adaptive-focus-b --moves crossover,between-the-legs,behind-the-back --output validation/local/repeat-robust-move-config.json
 npm run validation:tune-ball -- --manifest validation/local/manifests/mixed-moves-01.json --observations-dirs validation/local/repeatability/adaptive-focus-a,validation/local/repeatability/adaptive-focus-b --output validation/local/repeat-robust-tuned.json
 npm run validate:moves -- --manifest validation/local/manifests/mixed-moves-01.json --split calibration --config validation/local/mixed-moves-01-tuned-config.json
 npm run validate:moves -- --manifest validation/local/manifests/mixed-moves-01.json --split calibration --observations-dir validation/local/repeatability/adaptive-focus-b --config validation/local/repeat-robust-move-config.json
-npm run validation:ball -- --manifest validation/local/manifests/mixed-moves-01.json --split calibration
+npm run validation:ball -- --manifest validation/local/manifests/mixed-moves-01-adjudicated-v2.json --observation-dirs validation/local/repeatability/appearance-a --tracker-config validation/local/ranker-confidence-a.json --split calibration
 npm run validation:ball -- --manifest validation/manifest.json --additional-manifests validation/local/manifests/mixed-moves-01.json --observation-dirs validation/local/candidate-training-sources,validation/local/repeatability/adaptive-focus-a --split calibration
 npm run validation:tune-ball -- --manifest validation/manifest.json --additional-manifests validation/local/manifests/mixed-moves-01.json --observation-dirs-by-manifest validation/local/candidate-training-sources,validation/local/repeatability/adaptive-focus-a --output validation/local/combined-ball-tracker-tuned.json
 npm run validation:tune-ball -- --manifest validation/manifest.json --additional-manifests validation/local/manifests/mixed-moves-01.json --observation-dirs-by-manifest validation/local/candidate-training-sources,validation/local/repeatability/adaptive-focus-a --tune-association --output validation/local/association-tuned-a.json
@@ -101,7 +100,7 @@ npm run validation:tune -- --manifest validation/local/manifests/mixed-moves-01.
 npm run validation:tune -- --manifest validation/local/manifests/mixed-moves-01.json --observations-dirs validation/local/repeatability/appearance-a,validation/local/repeatability/appearance-b --ball-config validation/local/ranker-confidence-a.json --moves crossover,between-the-legs,behind-the-back --output validation/local/ranker-anatomy-move-tuned.json
 npm run validation:audit-labels -- --manifest validation/local/manifests/mixed-moves-01.json --observations-dirs validation/local/repeatability/appearance-a,validation/local/repeatability/appearance-b --ball-config validation/local/ranker-confidence-a.json
 python scripts/export-validation-observations.py --output-dir validation/local/repeatability/run-a --force mixed-moves-01-000
-npm run validation:repeatability -- --manifest validation/local/manifests/mixed-moves-01.json --runs validation/local/repeatability/run-a,validation/local/repeatability/run-b --config validation/local/repeat-robust-move-config.json
+npm run validation:repeatability -- --manifest validation/local/manifests/mixed-moves-01-adjudicated-v2.json --runs validation/local/repeatability/appearance-a,validation/local/repeatability/appearance-b --tracker-config validation/local/ranker-confidence-a.json
 ```
 
 ## Ball-identity slice
@@ -153,8 +152,8 @@ These are pipeline and coverage diagnostics only. A track existing in a frame do
 
 ## Verification status
 
-The latest mixed-video batch added full-clip coverage auditing, timestamp-level substitution diagnostics, worst-run-first configuration selection, bounded wrist-depth anatomy, and a 150 ms recent-stance feature for sparse handoffs. Its final verification passed 186/186 tests, strict TypeScript, the synthetic benchmark, and the production build. All named browser observation exports used in the report passed schema, identity, ordering, coordinate, and sampling-cadence gates. Synthetic detector runtime and unit fixtures are useful regressions but are not real-video accuracy evidence.
+The latest batch preserves metric world-landmark export/validation, promotes the repeat-robust real-video thresholds into live defaults, reclassifies metric-vetoed front-body transfers as crossovers, and makes diagnostic evaluation use the same post-filtered detector as normal evaluation. Verification passes 212/212 tests, strict TypeScript, the production build, and a 300-observation/50-event synthetic runtime benchmark in 14.02 ms. All named browser observation exports used in the current report passed schema, identity, ordering, coordinate, world-landmark, and sampling-cadence gates. Synthetic detector runtime and unit fixtures are useful regressions but are not real-video accuracy evidence.
 
-With the source-reviewed manifest, identity-safe tracker, and promoted live defaults, the two saved replays produce TP/FP/FN of 64/6/9 and 65/6/8. Live-three precision is 0.914286-0.915493, recall is 0.876712-0.890411, and F1 is 0.895105-0.902778; F1 spread is 0.007673 and passes the 0.03 repeatability diagnostic. Worst-run-first tuning prevents a stronger replay from hiding a weaker one. A move-favoring tracker reached F1 0.855172 but was rejected because combined ball identity F1 fell from 0.962025 to 0.772152. The live-three 95% gate still fails.
+With the final source-adjudicated manifest and fresh world-landmark observations, the current runtime produces TP/FP/FN of 64/9/3. Live-three precision is 0.876712, recall is 0.955224, and F1 is 0.914286, so the same-source calibration gate still fails on precision. Preserving a front-body transfer after the world-depth BTL veto recovers both previously missed crossovers, while setup-return ambiguity and BTL/BTB separation remain. Two source-reviewed partial end-of-segment detections are excluded through validated manifest intervals and still appear in diagnostics.
 
-Latest documented mixed calibration run: 2026-07-20. Results apply only to the controlled frontal-view recording used for calibration; there is no untouched mixed-video holdout.
+Latest documented mixed calibration run: 2026-10-21. Results apply only to the controlled frontal-view recording used for calibration; there is no untouched mixed-video holdout.

@@ -40,6 +40,17 @@ test("reports tracker prediction through occlusion without changing visible or a
   });
 });
 
+test("reports no-player scope exclusions without scoring them as live tracker misses", () => {
+  const labels: BallIdentityEvaluationLabel[] = [
+    visible(0),
+    { timeMs: 100, visibility: "out-of-scope", reason: "no-player", box: { x: 0.7, y: 0.4, width: 0.1, height: 0.1 } },
+  ];
+  const report = evaluateBallIdentity(labels, [observation(0, 0.4), observation(100, null)]);
+  assert.deepEqual([report.tracked.visibleLabels, report.tracked.truePositives, report.tracked.falseNegatives], [1, 1, 0]);
+  assert.deepEqual(report.scope, { excludedLabels: 1, matchedLabels: 1, unmatchedLabels: 0, reasons: { "no-player": 1 } });
+  assert.match(report.warnings.join(" "), /outside the live one-player product scope/);
+});
+
 test("separates measured distractor locks, missing tracks, and unmatched occlusion labels", () => {
   const labels: BallIdentityEvaluationLabel[] = [
     { timeMs: 0, visibility: "occluded" }, { timeMs: 100, visibility: "occluded" },
@@ -106,6 +117,10 @@ test("validates normalized boxes and unique timestamps", () => {
   assert.deepEqual(validateBallIdentityLabels([{ timeMs: 100, visibility: "absent" }, visible(0)]).map((label) => label.timeMs), [0, 100]);
   assert.deepEqual(validateBallIdentityEvaluationLabels([{ timeMs: 200, visibility: "occluded" }, { timeMs: 100, visibility: "absent" }, visible(0)]).map((label) => label.timeMs), [0, 100, 200]);
   assert.throws(() => validateBallIdentityLabels([{ timeMs: 0, visibility: "occluded" }]), /visible or absent/);
+  const scopeLabel = { timeMs: 300, visibility: "out-of-scope", reason: "no-player", box: { x: 0.2, y: 0.3, width: 0.1, height: 0.1 } } as const;
+  assert.deepEqual(validateBallIdentityEvaluationLabels([scopeLabel]), [scopeLabel]);
+  assert.throws(() => validateBallIdentityEvaluationLabels([{ ...scopeLabel, reason: "unknown" }]), /no-player reason/);
+  assert.throws(() => validateBallIdentityLabels([scopeLabel]), /visible or absent/);
 });
 
 test("reports candidate-set oracle recall separately from the selected track", () => {
@@ -130,6 +145,7 @@ test("parses source-aware multi-manifest ball evaluation without allowing duplic
     observationDirs: ["validation/local/a", "validation/local/b", "validation/local/c"], split: "calibration", allowIncomplete: false,
   });
   assert.throws(() => parseBallEvaluationArgs(["--split", "other"]), /Invalid validation split/);
+  assert.equal(parseBallEvaluationArgs(["--tracker-config", "validation/local/tracker.json"]).trackerConfig, "validation/local/tracker.json");
   assert.throws(() => requireUniqueBallEvaluationClipIds([{ id: "same" }, { id: "same" }]), /Duplicate ball-evaluation clip ID/);
 });
 

@@ -16,22 +16,23 @@ The preview stays at the camera's native frame rate while browser inference targ
 - New ball measurements are accepted only while a reliable player pose is present. Existing tracks can still predict through the normal short pose-loss window, preventing full-frame background motion from starting a session.
 - Live and upload paths share the observation schema, continuity tracker, and move detector. Upload sampling is paced at 100 ms, reports cadence diagnostics, and is rejected by evaluation when gaps or decoded-frame offsets are unsafe.
 - Upload annotation keeps human move labels separate from detector output. Ball labels now support tracked sidecars, import/export, 100 ms timestamp snapping, and predeclared schedule navigation, so observation regeneration cannot erase ground truth.
-- The validation set contains nine real controlled segments and 126 independently labeled repetitions of behind-the-back and between-the-legs moves. Chronological segments alternate between calibration and holdout.
-- A separate ignored mixed calibration source uses the first 84 seconds of one front-camera video: five source-reviewed segments and 73 manual labels across crossover, between-the-legs, and behind-the-back. Because it influenced tracker, anatomy, and threshold choices, it is not holdout evidence.
+- The validation set contains nine real controlled segments and 125 independently labeled repetitions of behind-the-back and between-the-legs moves. Chronological segments alternate between calibration and holdout.
+- Current browser exports retain MediaPipe metric world landmarks separately from normalized image landmarks. The move detector uses world-space controlling-wrist depth, when available, to reject front-body transfers that only project as behind-the-back or between-the-legs; legacy exports remain supported.
+- A separate ignored mixed calibration source uses the first 84 seconds of one front-camera video: five source-reviewed segments and 67 manual complete-event labels across crossover, between-the-legs, and behind-the-back. Because it influenced tracker, anatomy, threshold, and discrepancy-review choices, it is not holdout evidence.
 - Human labels are audited independently of move predictions. The annotation panel imports validated CSV/JSON/manifest labels, reports label count, observed body-center transitions, tracking coverage, and seek-only group/transition anchors, then exports a reviewed sidecar; it never rewrites a label.
 
 ## Measured status
 
-- Latest mixed-video implementation run: 186/186 tests, strict type-check, synthetic benchmark, and production build passing. Named browser exports preserve repeatability evidence; all reported runs passed runtime schema, clip-identity, ordering, coordinate, and cadence validation. Reviewed move-label revisions retain manual protocol/FPS/duration provenance and cannot replace holdout labels.
-- Current calibration after two-frame identity-safe reacquisition: controlled precision 0.658537, recall 0.490909, and F1 0.562500. Ball identity remains the dominant source of move errors.
-- The original two-class holdout is now consumed regression data. The promoted hybrid defaults measured controlled precision 0.705882, recall 0.507042, and F1 0.590164 on it; future release evidence requires a new source-independent holdout.
+- Latest implementation run: 212/212 tests, strict type-check, a 300-observation/50-event synthetic runtime benchmark in 14.02 ms, and the production build pass. Named browser exports preserve repeatability evidence; all reported runs passed runtime schema, clip-identity, ordering, coordinate, world-landmark, and cadence validation.
+- The current world-landmark browser regeneration is consumed development data. On the four controlled regression clips the current runtime produces 65 TP, 12 FP, and 5 FN: precision 0.844156, recall 0.928571, and F1 0.884354. The stale 67/3/3 result is not reproducible with the current pipeline and is no longer used as a milestone. On the mixed three-move source the current runtime produces 64 TP, 9 FP, and 3 FN: precision 0.876712, recall 0.955224, and F1 0.914286. Neither real-video move cohort passes the 95% precision-and-recall target.
+- The original two-class holdout is now consumed regression data and shares source IDs with calibration. Future release evidence requires a new source-independent holdout.
 - The five-class release gate remains blocked because crossover, hesitation, and in-and-out do not yet have independent labeled holdout coverage.
-- Independent 10 FPS decoded-frame review now covers all five mixed-video segments. It corrected the inherited rapid blocks and added source-visible repetitions omitted by the coarse CSV, producing 73 labels. With the identity-safe tracker, worst-run-first tuning, and promoted temporal stance/depth anatomy, paired live-three calibration is precision 0.914286-0.915493, recall 0.876712-0.890411, and F1 0.895105-0.902778. Between-the-legs recall and behind-the-back ambiguity remain the main errors. These are calibration diagnostics, not holdout evidence.
-- The predeclared source-aware calibration protocol contains 79 visible boxes, one absent label, and five occlusions. A versioned 14-feature pose-relative candidate ranker trained from these human boxes localizes 76/79 visible labels on both A/B exports. Precision/recall/F1 ranges are 0.962025-0.974359 / 0.962025 / 0.962025-0.968153. This clears the requested 95% ball calibration target, but the ranker is calibration-only and is not independent validation evidence.
+- Independent decoded-frame discrepancy review covers all five mixed-video segments and retains 67 complete events. Earlier fixed exports reached 67 TP, 2 FP, and 0 FN, but fresh current-pipeline browser regenerations did not reproduce that result. The current 64/9/3 result above supersedes it for implementation status; all of these runs are consumed same-source data, never holdout evidence.
+- The final mixed-video ball slice has 22 in-scope visible boxes, one absent label, one occlusion, and one separately reported no-player exclusion. The promoted tracker produces 21 TP, 1 FP, 1 FN, and 1 TN on both A/B exports: precision, recall, and F1 are each 0.954545. Candidate-oracle recall is also 21/22. This clears the requested 95% same-video ball calibration target, but it is calibration-only and is not independent validation evidence.
 - Expanded live-camera smoke tests continued inference on their controlled generated feed, but analyzed throughput varied from 4.6-8.2 FPS across isolated development runs. The latest dynamics run reported 99% measured and tracked coverage; an earlier appearance run reported 98% measured and 99% tracked coverage. Coverage measures whether a track exists, not whether it follows the correct object, and the 10 FPS performance target remains failed.
-- Learned ball inference is bounded to one object-model pass per analyzed frame. A primary miss schedules the tighter dribble-zone crop for the next sample; frames without a reliable player crop skip the object pass because they cannot acquire a track. The UI reports average/slowest latency and pass counts at an independent 4 FPS update cadence. A new phone run is still required to replace the historical 4.6-8.2 FPS measurement. Across the combined 79-visible-label calibration slice, candidates reach 0.974684 oracle recall. Rapid-transfer tracking misses, behind-the-back generalization, and a new independent holdout remain blockers to a 95% move claim.
+- Learned ball inference is bounded to one object-model pass per analyzed frame. A primary miss schedules the tighter dribble-zone crop for the next sample; frames without a reliable player crop skip the object pass because they cannot acquire a track. The UI reports average/slowest latency and pass counts at an independent 4 FPS update cadence. A new phone run is still required to replace the historical 4.6-8.2 FPS measurement. On the final mixed slice, candidates reach 0.954545 oracle recall. Behind-the-back generalization, source diversity, phone throughput, and a new independent holdout remain release blockers.
 
-The 95% result applies only to ball localization on the calibration videos used to train the ranker. No holdout or global 95% claim is supported. The next source-independent video is required to measure generalization, including black-ball behavior.
+The only current 95% result is the 0.954545 same-video ball-localization calibration slice. Current three-move event detection is below 95%. No holdout or global 95% claim is supported; the next source-independent video is required to measure generalization, including black-ball behavior.
 
 ## Commands
 
@@ -41,16 +42,17 @@ npm run typecheck
 npm test
 npm run benchmark
 npm run validation:prepare -- --input <path> --id <source-id> --move <move-name>
-npm run validation:import-mixed -- --csv <path> --source-id <source-id> --duration-seconds <seconds>
+npm run validation:import-mixed -- --csv <path> --source-id <source-id> --duration-seconds <seconds> --split calibration|holdout
+npm run validation:assemble -- --calibration <calibration-manifest> --holdout <holdout-manifest> --output validation/local/manifests/<evaluation>.json
 npm run validation:tune -- --manifest validation/manifest.json
 npm run validation:tune -- --manifest <manifest> --observations-dirs <run-a>,<run-b>
 npm run validation:tune-ball -- --manifest <manifest> --observations-dirs <run-a>,<run-b>
-npm run validation:repeatability -- --manifest validation/manifest.json --runs <run-a>,<run-b> --config <saved-config>
+npm run validation:repeatability -- --manifest <manifest> --runs <run-a>,<run-b> --tracker-config <tracker-config> [--config <move-config>]
 npm run validation:audit-labels -- --manifest <calibration-manifest> --observations-dirs <run-a>,<run-b> --ball-config <tracker-config> --transition-label-tolerance-ms 250
 npm run validation:apply-reviewed-labels -- --manifest <calibration-manifest> --labels <sidecar-a>,<sidecar-b> --output validation/local/manifests/<reviewed>.json
 npm run validate:moves -- --manifest validation/manifest.json --split calibration
 npm run validate:moves -- --manifest <manifest> --split calibration --diagnostics
-npm run validation:ball -- --manifest validation/manifest.json --split calibration
+npm run validation:ball -- --manifest <manifest> --observation-dirs <run> --tracker-config <tracker-config> --split calibration
 npm run validation:ball-dataset -- --manifest validation/manifest.json --split calibration
 npm run validation:ball-dataset -- --manifest validation/manifest.json --additional-manifests <other-calibration-manifest> --output validation/local/ball-dataset/<name>
 npm run build

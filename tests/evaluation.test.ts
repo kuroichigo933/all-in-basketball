@@ -60,6 +60,18 @@ test("exposes the exact expected and actual indices for class substitutions", ()
   assert.deepEqual(matches.unmatchedActual, [1]);
 });
 
+test("confusion matching reserves a correct detection before a simultaneous wrong-class rule", () => {
+  const expected = [{ move: "between-the-legs" as const, startMs: 1000, endMs: 1400 }];
+  const actual = [
+    { move: "in-and-out" as const, startMs: 1000, endMs: 1400, confidence: 0.9, evidence: [] },
+    { move: "between-the-legs" as const, startMs: 1000, endMs: 1400, confidence: 0.7, evidence: [] },
+  ];
+  const report = evaluateMoveConfusion(expected, actual);
+  assert.equal(report.matched["between-the-legs"]?.["between-the-legs"], 1);
+  assert.equal(report.matched["between-the-legs"]?.["in-and-out"], undefined);
+  assert.equal(report.spurious["in-and-out"], 1);
+});
+
 test("matches rapid neighboring events one-to-one by nearest center and combines reports", () => {
   const report = evaluateMoveConfusion([
     { move: "crossover", startMs: 1000, endMs: 1200 },

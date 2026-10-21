@@ -12,7 +12,18 @@ export type BallIdentityLabel =
   | { timeMs: number; visibility: "absent" };
 
 export type BallOcclusionLabel = { timeMs: number; visibility: "occluded" };
-export type BallIdentityEvaluationLabel = BallIdentityLabel | BallOcclusionLabel;
+/**
+ * An independently annotated ball that is outside the live product contract.
+ * The box is retained for auditability, but the label is not scored as a live
+ * tracker positive because live tracking requires one player in view.
+ */
+export type BallScopeExclusionLabel = {
+  timeMs: number;
+  visibility: "out-of-scope";
+  reason: "no-player";
+  box: BallBoundingBox;
+};
+export type BallIdentityEvaluationLabel = BallIdentityLabel | BallOcclusionLabel | BallScopeExclusionLabel;
 
 export type BallIdentityObservation = Pick<MotionObservation, "timeMs" | "ball" | "ballSource" | "ballMeasurement" | "ballDetectorId" | "ballCandidates"> & {
   /** True only when this frame supplied a detector measurement, false for tracker prediction. */
@@ -67,6 +78,12 @@ export type BallIdentityReport = {
     p95NearestCenterErrorRadii: number | null;
   };
   occlusion: BallOcclusionMetrics;
+  scope: {
+    excludedLabels: number;
+    matchedLabels: number;
+    unmatchedLabels: number;
+    reasons: Record<BallScopeExclusionLabel["reason"], number>;
+  };
   timing: {
     toleranceMs: number;
     matchedLabels: number;
@@ -98,7 +115,15 @@ type LabelObservationMatch = {
 const finite = (value: number) => Number.isFinite(value);
 const inUnitInterval = (value: number) => finite(value) && value >= 0 && value <= 1;
 
-function validateLabels(value: unknown, allowOccluded: boolean): BallIdentityEvaluationLabel[] {
+function validateBox(timeMs: number, box: BallBoundingBox | undefined, labelKind: string) {
+  if (!box) throw new Error(`${labelKind} ball label at ${timeMs} ms needs a box.`);
+  const { x, y, width, height } = box;
+  if (![x, y, width, height].every(finite) || width <= 0 || height <= 0 || !inUnitInterval(x) || !inUnitInterval(y) || x + width > 1 || y + height > 1) {
+    throw new Error(`${labelKind} ball box at ${timeMs} ms must be a positive normalized box inside the frame.`);
+  }
+}
+
+function validateLabels(value: unknown, allowEvaluationOnly: boolean): BallIdentityEvaluationLabel[] {
   if (!Array.isArray(value)) throw new Error("Ball identity labels must be an array.");
   const times = new Set<number>();
   for (const candidate of value) {
@@ -107,13 +132,15 @@ function validateLabels(value: unknown, allowOccluded: boolean): BallIdentityEva
     if (!finite(label.timeMs ?? Number.NaN) || (label.timeMs ?? -1) < 0) throw new Error("Ball identity label timeMs must be a non-negative number.");
     if (times.has(label.timeMs!)) throw new Error(`Duplicate ball identity label at ${label.timeMs} ms.`);
     times.add(label.timeMs!);
-    if (label.visibility === "absent" || (allowOccluded && label.visibility === "occluded")) continue;
-    const expected = allowOccluded ? "visible, absent, or occluded" : "visible or absent";
-    if (label.visibility !== "visible" || !("box" in label) || !label.box) throw new Error(`Ball identity label at ${label.timeMs} ms needs ${expected} visibility.`);
-    const { x, y, width, height } = label.box;
-    if (![x, y, width, height].every(finite) || width <= 0 || height <= 0 || !inUnitInterval(x) || !inUnitInterval(y) || x + width > 1 || y + height > 1) {
-      throw new Error(`Visible ball box at ${label.timeMs} ms must be a positive normalized box inside the frame.`);
+    if (label.visibility === "absent" || (allowEvaluationOnly && label.visibility === "occluded")) continue;
+    if (allowEvaluationOnly && label.visibility === "out-of-scope") {
+      if (!("reason" in label) || label.reason !== "no-player") throw new Error(`Out-of-scope ball label at ${label.timeMs} ms needs the no-player reason.`);
+      validateBox(label.timeMs!, "box" in label ? label.box : undefined, "Out-of-scope");
+      continue;
     }
+    const expected = allowEvaluationOnly ? "visible, absent, occluded, or out-of-scope" : "visible or absent";
+    if (label.visibility !== "visible") throw new Error(`Ball identity label at ${label.timeMs} ms needs ${expected} visibility.`);
+    validateBox(label.timeMs!, "box" in label ? label.box : undefined, "Visible");
   }
   return [...value].sort((a, b) => a.timeMs - b.timeMs) as BallIdentityEvaluationLabel[];
 }
@@ -189,13 +216,12 @@ function scoreMatches(
   pointFor: (observation: BallIdentityObservation) => Point | null,
   maximumCenterErrorRadii: number,
 ): BallIdentityMetrics {
-  const scoredMatches = matches.filter(({ label }) => label.visibility !== "occluded");
+  const scoredMatches = matches.filter(({ label }) => label.visibility === "visible" || label.visibility === "absent");
   let truePositives = 0; let falsePositives = 0; let falseNegatives = 0; let trueNegatives = 0;
   const centerErrors: number[] = [];
   const visibleLabels = scoredMatches.filter(({ label }) => label.visibility === "visible").length;
   const absentLabels = scoredMatches.length - visibleLabels;
   for (const { label, observation } of scoredMatches) {
-    if (label.visibility === "occluded") continue;
     if (!observation) {
       if (label.visibility === "visible") falseNegatives += 1;
       continue;
@@ -205,6 +231,7 @@ function scoreMatches(
       if (point) falsePositives += 1; else trueNegatives += 1;
       continue;
     }
+    if (label.visibility !== "visible") continue;
     if (!point) { falseNegatives += 1; continue; }
     const error = centerErrorRadii(point, label.box); centerErrors.push(error);
     if (error <= maximumCenterErrorRadii) truePositives += 1;
@@ -251,8 +278,19 @@ function scoreOcclusions(matches: LabelObservationMatch[]): BallOcclusionMetrics
   };
 }
 
+function scoreScopeExclusions(matches: LabelObservationMatch[]): BallIdentityReport["scope"] {
+  const exclusions = matches.filter(({ label }) => label.visibility === "out-of-scope");
+  const matchedLabels = exclusions.filter(({ observation }) => observation !== null).length;
+  return {
+    excludedLabels: exclusions.length,
+    matchedLabels,
+    unmatchedLabels: exclusions.length - matchedLabels,
+    reasons: { "no-player": exclusions.filter(({ label }) => label.visibility === "out-of-scope" && label.reason === "no-player").length },
+  };
+}
+
 function scoreCandidateOracle(matches: LabelObservationMatch[], maximumCenterErrorRadii: number): BallIdentityReport["candidateOracle"] {
-  const scored = matches.filter(({ label }) => label.visibility !== "occluded");
+  const scored = matches.filter(({ label }) => label.visibility === "visible" || label.visibility === "absent");
   const available = scored.every(({ observation }) => !observation || Array.isArray(observation.ballCandidates));
   const visible = scored.filter(({ label }) => label.visibility === "visible");
   const absent = scored.filter(({ label }) => label.visibility === "absent");
@@ -293,6 +331,7 @@ export function evaluateBallIdentity(
   const raw = rawMetricsAvailable ? scoreMatches(matches, (observation) => observation.ballMeasured ? observation.ballMeasurement ?? null : null, maximumCenterErrorRadii) : null;
   const candidateOracle = scoreCandidateOracle(matches, maximumCenterErrorRadii);
   const occlusion = scoreOcclusions(matches);
+  const scope = scoreScopeExclusions(matches);
   const matchedOffsets = matches.flatMap(({ offsetMs }) => offsetMs === null ? [] : [offsetMs]);
   const unmatchedLabels = matches.filter(({ observation }) => observation === null).length;
   const warnings: string[] = [];
@@ -300,11 +339,12 @@ export function evaluateBallIdentity(
   if (unmatchedLabels) warnings.push(`${unmatchedLabels} ball labels have no observation within ${timestampToleranceMs} ms.`);
   if (!labels.some((label) => label.visibility === "absent")) warnings.push("No absent-ball labels were supplied, so false-positive behavior outside visible-ball frames is not measured.");
   if (occlusion.measuredFrames) warnings.push(`${occlusion.measuredFrames} occluded ball labels matched accepted detector measurements; inspect them for distractor locks.`);
+  if (scope.excludedLabels) warnings.push(`${scope.excludedLabels} ball labels are reported as outside the live one-player product scope and are excluded from identity metrics.`);
   const countBy = (values: string[]) => Object.fromEntries(Array.from(new Set(values)).sort().map((value) => [value, values.filter((item) => item === value).length]));
   const sources = countBy(ordered.map((observation) => observation.ballSource ?? "unknown"));
   const detectors = countBy(ordered.flatMap((observation) => observation.ballDetectorId ? [observation.ballDetectorId] : []));
   return {
-    tracked, raw, candidateOracle, occlusion,
+    tracked, raw, candidateOracle, occlusion, scope,
     timing: {
       toleranceMs: timestampToleranceMs,
       matchedLabels: matches.length - unmatchedLabels,

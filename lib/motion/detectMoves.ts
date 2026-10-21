@@ -2,7 +2,20 @@ import type { AnalysisSummary, MotionObservation, MoveDetection, Point } from ".
 
 const clamp = (value: number) => Math.max(0, Math.min(1, value));
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+const distance3d = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y, (a.z ?? 0) - (b.z ?? 0));
 const torsoWidth = (o: MotionObservation) => Math.max(0.08, distance(o.leftHip, o.rightHip));
+/**
+ * Knee stance must not use torsoWidth's 8%-of-frame tracking floor: that
+ * makes equivalent anatomy appear narrower as the player moves away. The
+ * frontal-view shoulder span is scale-stable; old exports without shoulders
+ * use a conservative hip-to-shoulder approximation.
+ */
+const stanceWidth = (o: MotionObservation) => {
+  const shoulders = o.leftShoulder && o.rightShoulder &&
+    (o.leftShoulder.visibility ?? 1) >= 0.35 && (o.rightShoulder.visibility ?? 1) >= 0.35
+    ? distance(o.leftShoulder, o.rightShoulder) : 0;
+  return Math.max(0.025, shoulders || distance(o.leftHip, o.rightHip) * 1.5);
+};
 const centerX = (o: MotionObservation) => (o.leftHip.x + o.rightHip.x) / 2;
 
 export type MoveDetectionConfig = {
@@ -12,12 +25,36 @@ export type MoveDetectionConfig = {
   minimumScreenLateralTravel: number;
   maximumTorsoCenterTravelHipWidths: number;
   minimumKeypointConfidence: number;
+  /** Minimum accepted confidence for the behind-the-back class after all
+   * geometric conflict resolution. */
+  minimumBehindBackConfidence: number;
+  /** Legacy names retained for saved configs; stance thresholds are shoulder-width normalized. */
   behindMaximumKneeSpreadHipWidths: number;
   lateralBetweenLegsMinimumKneeSpreadHipWidths: number;
   lateralBetweenLegsStrongKneeSpreadHipWidths: number;
   betweenLegsVeryStrongKneeSpreadHipWidths: number;
+  /** Minimum shoulder-normalized stance for a wrist-depth-only BTL fallback. */
+  betweenLegsDepthBandMinimumKneeSpreadShoulderWidths: number;
+  /** Moderate stance accepted only with simultaneous wrist and measured-ball corridor support. */
+  betweenLegsLowCorridorMinimumKneeSpreadShoulderWidths: number;
+  minimumLegCorridorBallRatio: number;
+  /** A clearly front-of-body controlling wrist vetoes BTL unless stance is extreme. */
+  betweenLegsFrontDepthVetoShoulderWidths: number;
+  betweenLegsFrontDepthOverrideStanceShoulderWidths: number;
+  /** Metric world-space depth vetoes front-of-body transfers that project as
+   * behind-the-back or between-the-legs in the image plane. */
+  behindBackFrontWorldDepthVetoShoulderWidths: number;
+  betweenLegsFrontWorldDepthVetoShoulderWidths: number;
+  betweenLegsFrontWorldDepthOverrideStanceShoulderWidths: number;
+  /** Reclassifies a world-landmark BTB fallback when the measured crossing is
+   * below the hips and the legs are visibly open at that instant. */
+  betweenLegsCrossingRelabelStanceShoulderWidths: number;
   /** Extreme stance in the prior 150 ms can survive a sparse sample at the handoff itself. */
   betweenLegsRecentExtremeKneeSpreadHipWidths: number;
+  /** Recent stance window used when knee-corridor hand state lags the ball transfer. */
+  poseTransferRecentStanceWindowMs: number;
+  /** Rejects outside-corridor handoffs when lower-body pose has visibly collapsed. */
+  minimumPlausibleKneeSpreadHipWidths: number;
   poseTransferBallProximityHipWidths: number;
   poseTransferCrossoverMaximumWristDepthHipWidths: number;
   poseTransferOutsideCorridorCrossoverMaximumWristDepthHipWidths: number;
@@ -47,21 +84,33 @@ export type MoveDetectionConfig = {
 export const DEFAULT_MOVE_DETECTION_CONFIG: Readonly<MoveDetectionConfig> = {
   minimumPoseConfidence: 0.35, minimumBallConfidence: 0.25, maximumObservationGapMs: 350,
   minimumScreenLateralTravel: 0.04, maximumTorsoCenterTravelHipWidths: 0.8,
-  minimumKeypointConfidence: 0.35, behindMaximumKneeSpreadHipWidths: 2.6,
-  lateralBetweenLegsMinimumKneeSpreadHipWidths: 2.58,
-  lateralBetweenLegsStrongKneeSpreadHipWidths: 2.62,
-  betweenLegsVeryStrongKneeSpreadHipWidths: 2.68,
-  betweenLegsRecentExtremeKneeSpreadHipWidths: 2.75,
+  minimumKeypointConfidence: 0.35, behindMaximumKneeSpreadHipWidths: 1.72,
+  minimumBehindBackConfidence: 0.6,
+  lateralBetweenLegsMinimumKneeSpreadHipWidths: 1.72,
+  lateralBetweenLegsStrongKneeSpreadHipWidths: 1.76,
+  betweenLegsVeryStrongKneeSpreadHipWidths: 1.82,
+  betweenLegsDepthBandMinimumKneeSpreadShoulderWidths: 1.78,
+  betweenLegsLowCorridorMinimumKneeSpreadShoulderWidths: 1.6,
+  minimumLegCorridorBallRatio: 0.1,
+  betweenLegsFrontDepthVetoShoulderWidths: -4.8,
+  betweenLegsFrontDepthOverrideStanceShoulderWidths: 1.9,
+  behindBackFrontWorldDepthVetoShoulderWidths: -0.9,
+  betweenLegsFrontWorldDepthVetoShoulderWidths: -1.2,
+  betweenLegsFrontWorldDepthOverrideStanceShoulderWidths: 1.75,
+  betweenLegsCrossingRelabelStanceShoulderWidths: 1.74,
+  betweenLegsRecentExtremeKneeSpreadHipWidths: 1.84,
+  poseTransferRecentStanceWindowMs: 600,
+  minimumPlausibleKneeSpreadHipWidths: 1,
   poseTransferBallProximityHipWidths: 1, poseTransferCrossoverMaximumWristDepthHipWidths: -7,
   poseTransferOutsideCorridorCrossoverMaximumWristDepthHipWidths: -5.8,
   poseTransferOutsideCorridorBetweenLegsMinimumWristDepthHipWidths: -5.25,
   poseTransferOutsideCorridorBetweenLegsMaximumWristDepthHipWidths: -4,
   poseTransferMaximumTorsoTravelHipWidths: 0.25,
-  poseTransferConfirmationMs: 250, poseTransferCooldownMs: 550,
-  minimumLateralDurationMs: 500,
+  poseTransferConfirmationMs: 250, poseTransferCooldownMs: 450,
+  minimumLateralDurationMs: 400,
   lateralWindowMs: 1400, centerlineMarginHipWidths: 0.18, lateralTravelHipWidths: 0.55,
   handProximityHipWidths: 2.2, lateralCrossoverMaximumWristDepthHipWidths: -7,
-  minimumLegCorridorControlRatio: 0.35,
+  minimumLegCorridorControlRatio: 0.25,
   legRegionHipMargin: 0.15, hipBandHalfHeight: 0.3,
   inAndOutWindowMs: 1600, inAndOutInwardTravel: 0.45, inAndOutReturnTolerance: 0.45,
   hesitationMinimumMs: 450, hesitationMaximumMs: 1600, hesitationApproachTravel: 0.25,
@@ -73,7 +122,8 @@ function quality(window: MotionObservation[]) {
 }
 
 const SAME_MOVE_CENTER_GAP_MS = 220;
-const COMPETING_MOVE_CENTER_GAP_MS = 200;
+const COMPETING_MOVE_CENTER_GAP_MS = 300;
+const DECISIVE_SPECIFIC_CONFIDENCE_MARGIN = 0.12;
 
 function addIfDistinct(found: MoveDetection[], detection: MoveDetection) {
   const duplicateIndex = found.findIndex((candidate) =>
@@ -131,16 +181,31 @@ export function resolveMoveDetections(detections: MoveDetection[]): MoveDetectio
     if (deduplicated.some((event) => event.move === candidate.move && Math.abs(eventCenterMs(event) - eventCenterMs(candidate)) <= SAME_MOVE_CENTER_GAP_MS)) continue;
     deduplicated.push(candidate);
   }
-  const ambiguousSpecific = deduplicated.filter((candidate) => isSpecificLateralMove(candidate) && deduplicated.some((event) =>
+  // Different rules can describe the same physical handoff a few samples
+  // apart. Retain a specific classification only when it decisively beats
+  // every contradictory candidate; otherwise abstain. Applying the rule in
+  // both directions prevents a weak pose-transfer fallback from surviving
+  // beside a substantially stronger lateral-window classification.
+  const decisiveSpecific = deduplicated.filter((candidate) => isSpecificLateralMove(candidate) && (() => {
+    const competitors = deduplicated.filter((event) => isSpecificLateralMove(event) && event.move !== candidate.move &&
+      Math.abs(eventCenterMs(event) - eventCenterMs(candidate)) <= COMPETING_MOVE_CENTER_GAP_MS);
+    return competitors.length > 0 && competitors.every((event) =>
+      candidate.confidence - event.confidence >= DECISIVE_SPECIFIC_CONFIDENCE_MARGIN);
+  })());
+  const conflictLosers = new Set(deduplicated.filter((candidate) => isSpecificLateralMove(candidate) && decisiveSpecific.some((event) =>
+    event.move !== candidate.move && Math.abs(eventCenterMs(event) - eventCenterMs(candidate)) <= COMPETING_MOVE_CENTER_GAP_MS)));
+  const eligible = deduplicated.filter((candidate) => !conflictLosers.has(candidate));
+  const ambiguousSpecific = eligible.filter((candidate) => isSpecificLateralMove(candidate) && eligible.some((event) =>
     isSpecificLateralMove(event) && event.move !== candidate.move && Math.abs(eventCenterMs(event) - eventCenterMs(candidate)) <= COMPETING_MOVE_CENTER_GAP_MS));
-  const unambiguous = deduplicated.filter((candidate) => !ambiguousSpecific.some((event) =>
+  const unambiguous = eligible.filter((candidate) => !ambiguousSpecific.some((event) =>
     isLateralMove(candidate) && Math.abs(eventCenterMs(event) - eventCenterMs(candidate)) <= COMPETING_MOVE_CENTER_GAP_MS));
   const accepted = unambiguous.filter((candidate) => candidate.move !== "crossover" || !unambiguous.some((event) =>
     isSpecificLateralMove(event) && Math.abs(eventCenterMs(event) - eventCenterMs(candidate)) <= COMPETING_MOVE_CENTER_GAP_MS));
   return accepted.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || b.confidence - a.confidence);
 }
 
-export function detectMoves(observations: MotionObservation[], config: MoveDetectionConfig = DEFAULT_MOVE_DETECTION_CONFIG): MoveDetection[] {
+/** Emits all rule candidates before temporal conflict resolution. Intended for diagnostics and detector tests. */
+export function detectMoveCandidates(observations: MotionObservation[], config: MoveDetectionConfig = DEFAULT_MOVE_DETECTION_CONFIG): MoveDetection[] {
   const usable = observations.filter((o) => o.ball && o.poseConfidence >= config.minimumPoseConfidence && o.ballConfidence >= config.minimumBallConfidence);
   const found: MoveDetection[] = [];
 
@@ -217,13 +282,22 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
     }).length;
     const legCorridorBallRatio = legCorridorBallFrames / window.length;
     const kneeSpreadHipWidths = median(window.map((observation) =>
-      Math.abs(observation.leftKnee.x - observation.rightKnee.x) / torsoWidth(observation)));
+      Math.abs(observation.leftKnee.x - observation.rightKnee.x) / stanceWidth(observation)));
     const wristDepths = [crossingIndex, crossingIndex + 1].flatMap((index) => {
       const observation = usable[index]; const observationWidth = torsoWidth(observation);
       const hipDepth = ((observation.leftHip.z ?? 0) + (observation.rightHip.z ?? 0)) / 2;
       return [observation.leftWrist.z, observation.rightWrist.z]
         .filter((depth): depth is number => depth !== undefined)
         .map((depth) => (depth - hipDepth) / observationWidth);
+    });
+    const controllingWristDepths = window.flatMap((observation) => {
+      if (!isMeasuredBall(observation)) return [];
+      const wrists = [observation.leftWrist, observation.rightWrist].filter((wrist) => wrist.z !== undefined);
+      if (!wrists.length) return [];
+      const wrist = wrists.reduce((nearest, candidate) =>
+        distance(observation.ball!, candidate) < distance(observation.ball!, nearest) ? candidate : nearest);
+      const hipDepth = ((observation.leftHip.z ?? 0) + (observation.rightHip.z ?? 0)) / 2;
+      return [(wrist.z! - hipDepth) / stanceWidth(observation)];
     });
     const crossoverDepthSupported = !wristDepths.length || Math.min(...wristDepths) < config.lateralCrossoverMaximumWristDepthHipWidths;
     const centeredBelowHips = crossing.ball.x > legLeft && crossing.ball.x < legRight &&
@@ -237,22 +311,31 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
     // interpolation artifact as a crossover or behind-the-back move.
     const temporalBetweenLegsSupported = kneeSpreadHipWidths >= config.lateralBetweenLegsMinimumKneeSpreadHipWidths &&
       legCorridorControlRatio >= config.minimumLegCorridorControlRatio && legCorridorBallRatio >= 0.2;
-    const depthBandBetweenLegsSupported = kneeSpreadHipWidths >= config.lateralBetweenLegsMinimumKneeSpreadHipWidths &&
+    const depthBandBetweenLegsSupported = kneeSpreadHipWidths >= config.betweenLegsDepthBandMinimumKneeSpreadShoulderWidths &&
       wristDepths.some((depth) => depth >= config.poseTransferOutsideCorridorBetweenLegsMinimumWristDepthHipWidths &&
         depth <= config.poseTransferOutsideCorridorBetweenLegsMaximumWristDepthHipWidths);
+    const lowCorridorBetweenLegsSupported =
+      kneeSpreadHipWidths >= config.betweenLegsLowCorridorMinimumKneeSpreadShoulderWidths &&
+      legCorridorControlRatio >= config.minimumLegCorridorControlRatio &&
+      legCorridorBallRatio >= config.minimumLegCorridorBallRatio;
+    const frontDepthVeto = controllingWristDepths.length > 0 && median(controllingWristDepths) <
+      config.betweenLegsFrontDepthVetoShoulderWidths &&
+      kneeSpreadHipWidths < config.betweenLegsFrontDepthOverrideStanceShoulderWidths;
     // In very wide stances, 10 Hz samples can miss the instant the ball is
     // inside the leg corridor entirely. Requiring sustained in-corridor wrist
     // control keeps this fallback anatomical rather than stance-only.
     const wideStanceBetweenLegsSupported = kneeSpreadHipWidths >= config.betweenLegsVeryStrongKneeSpreadHipWidths &&
       legCorridorControlRatio >= config.minimumLegCorridorControlRatio;
     const projectedBehindDepthSupported = wristDepths.length > 0 && !crossoverDepthSupported;
-    if (centeredBelowHips && betweenLegsStanceSupported || temporalBetweenLegsSupported || wideStanceBetweenLegsSupported || depthBandBetweenLegsSupported) {
+    if (!frontDepthVeto && (centeredBelowHips && betweenLegsStanceSupported && legCorridorBallRatio > 0 ||
+      temporalBetweenLegsSupported || wideStanceBetweenLegsSupported || depthBandBetweenLegsSupported || lowCorridorBetweenLegsSupported)) {
       addIfDistinct(found, { move: "between-the-legs", startMs: a.timeMs, endMs: c.timeMs,
         confidence: clamp(0.55 + quality(window) * 0.3 + Math.min(displacement, 1) * 0.15),
         evidence: ["measured ball endpoints crossed the body centerline", "crossing point stayed between the projected knees and below the hips",
-          `normalized knee spread remained wide at ${kneeSpreadHipWidths.toFixed(2)} hip widths`,
+          `normalized knee spread remained wide at ${kneeSpreadHipWidths.toFixed(2)} shoulder widths`,
           `a controlling wrist was visible in the leg corridor for ${(legCorridorControlRatio * 100).toFixed(0)}% of the transfer`,
           `measured ball occupied the leg corridor for ${(legCorridorBallRatio * 100).toFixed(0)}% of the transfer`,
+          ...(lowCorridorBetweenLegsSupported ? ["moderate stance retained simultaneous wrist and measured-ball corridor support"] : []),
           ...(depthBandBetweenLegsSupported ? ["wrist depth crossed the between-the-legs depth band"] : [])] });
     } else if (throughHipBand || (throughLegRegion || centeredBelowHips) &&
       (projectedBehindDepthSupported || !wristDepths.length)) {
@@ -260,18 +343,18 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
         confidence: clamp(0.48 + quality(window) * 0.3 + Math.min(displacement, 1) * 0.17),
         evidence: [...(centeredBelowHips && !throughLegRegion && !throughHipBand
           ? ["measured ball endpoints crossed behind the body", "crossing point passed below the projected knee line",
-            `normalized knee spread remained narrow at ${kneeSpreadHipWidths.toFixed(2)} hip widths`, "wrist depth stayed behind the crossover depth boundary"]
+            `normalized knee spread remained narrow at ${kneeSpreadHipWidths.toFixed(2)} shoulder widths`, "wrist depth stayed behind the crossover depth boundary"]
           : throughLegRegion
           ? ["measured ball endpoints crossed behind the body", "crossing point entered the projected leg region without sustained wrist control in that corridor"]
           : ["measured ball endpoints crossed at hip height", "crossing point stayed in the narrow hip band", "trajectory avoided the between-knee region"]),
-          `normalized knee spread ${kneeSpreadHipWidths.toFixed(2)} hip widths`,
+          `normalized knee spread ${kneeSpreadHipWidths.toFixed(2)} shoulder widths`,
           `leg-corridor wrist/ball support ${(legCorridorControlRatio * 100).toFixed(0)}%/${(legCorridorBallRatio * 100).toFixed(0)}%`] });
     } else if (nearHands < width * config.handProximityHipWidths && crossoverDepthSupported) {
       const confidence = clamp(0.45 + displacement * 0.18 + quality(window) * 0.25);
       addIfDistinct(found, { move: "crossover", startMs: a.timeMs, endMs: c.timeMs, confidence,
         evidence: ["ball crossed the hip centerline", `normalized lateral travel ${displacement.toFixed(2)}`, "ball remained near a wrist",
           wristDepths.length ? "a controlling wrist stayed in front of the hips" : "pose depth was unavailable; lateral anatomy was used",
-          `normalized knee spread ${kneeSpreadHipWidths.toFixed(2)} hip widths`,
+          `normalized knee spread ${kneeSpreadHipWidths.toFixed(2)} shoulder widths`,
           `leg-corridor wrist/ball support ${(legCorridorControlRatio * 100).toFixed(0)}%/${(legCorridorBallRatio * 100).toFixed(0)}%`] });
     }
   }
@@ -304,12 +387,16 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
     const width = torsoWidth(observation);
     if (Math.abs(centerX(observation) - centerX(previousObservation)) / width > config.poseTransferMaximumTorsoTravelHipWidths ||
       distance(observation.ball!, activeWrist) > width * config.poseTransferBallProximityHipWidths) continue;
-    const kneeSpread = Math.abs(observation.leftKnee.x - observation.rightKnee.x) / width;
+    const kneeSpread = Math.abs(observation.leftKnee.x - observation.rightKnee.x) / stanceWidth(observation);
+    const recentKneeSpread = Math.max(...usable.slice(0, index + 1)
+      .filter((candidate) => observation.timeMs - candidate.timeMs <= config.poseTransferRecentStanceWindowMs)
+      .map((candidate) => Math.abs(candidate.leftKnee.x - candidate.rightKnee.x) / stanceWidth(candidate)));
     const hipDepth = ((observation.leftHip.z ?? 0) + (observation.rightHip.z ?? 0)) / 2;
     const wristDepthHipWidths = activeWrist.z === undefined ? null : (activeWrist.z - hipDepth) / width;
     const move: MoveDetection["move"] = wristDepthHipWidths !== null && wristDepthHipWidths < config.poseTransferCrossoverMaximumWristDepthHipWidths
       ? "crossover"
-      : kneeSpread < config.behindMaximumKneeSpreadHipWidths ? "behind-the-back" : "between-the-legs";
+      : kneeSpread >= config.behindMaximumKneeSpreadHipWidths || recentKneeSpread >= config.betweenLegsVeryStrongKneeSpreadHipWidths
+        ? "between-the-legs" : "behind-the-back";
     if (move === "between-the-legs") {
       const confirmations = corridorHands.slice(index).filter((hand, relativeIndex) =>
         usable[index + relativeIndex].timeMs - observation.timeMs <= config.poseTransferConfirmationMs && hand === activeHand).length;
@@ -320,7 +407,9 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
       confidence: clamp(0.5 + Math.min(observation.poseConfidence, observation.ballConfidence) * 0.25 + Math.min(1, Math.abs(kneeSpread - config.behindMaximumKneeSpreadHipWidths)) * 0.12),
       evidence: ["controlling wrist changed inside the knee corridor", "measured ball stayed near the receiving wrist", move === "crossover"
         ? `receiving wrist stayed ${Math.abs(wristDepthHipWidths!).toFixed(2)} hip widths in front of the hips`
-        : move === "behind-the-back" ? "knee spread remained narrow relative to the hips" : "receiving hand persisted while the knee spread remained wide"],
+        : move === "behind-the-back" ? "knee spread remained narrow relative to the hips"
+        : recentKneeSpread > kneeSpread ? "recent wide stance preceded the delayed receiving-hand state"
+        : "receiving hand persisted while the knee spread remained wide"],
     });
     lastPoseTransferMs = observation.timeMs;
   }
@@ -361,10 +450,11 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
       observation.timeMs - lastCrossoverTransferMs < config.poseTransferCooldownMs ||
       wristInKneeCorridor(observation, activeHand)) continue;
     const width = torsoWidth(observation);
-    const kneeSpreadHipWidths = Math.abs(observation.leftKnee.x - observation.rightKnee.x) / width;
+    const kneeSpreadHipWidths = Math.abs(observation.leftKnee.x - observation.rightKnee.x) / stanceWidth(observation);
+    if (kneeSpreadHipWidths < config.minimumPlausibleKneeSpreadHipWidths) continue;
     const recentKneeSpreadHipWidths = Math.max(...usable.slice(0, index + 1)
       .filter((candidate) => observation.timeMs - candidate.timeMs <= 150)
-      .map((candidate) => Math.abs(candidate.leftKnee.x - candidate.rightKnee.x) / torsoWidth(candidate)));
+      .map((candidate) => Math.abs(candidate.leftKnee.x - candidate.rightKnee.x) / stanceWidth(candidate)));
     const activeWrist = activeHand === "left" ? observation.leftWrist : observation.rightWrist;
     const hipDepth = ((observation.leftHip.z ?? 0) + (observation.rightHip.z ?? 0)) / 2;
     const wristDepthHipWidths = activeWrist.z === undefined ? null : (activeWrist.z - hipDepth) / width;
@@ -392,9 +482,9 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
       evidence: ["measured ball control changed between wrists", "receiving hand remained outside the knee corridor", "receiving hand control persisted",
         ...(move === "between-the-legs" ? ["wide stance and wrist depth supplied sparse-sampling between-the-legs evidence"] : []),
         ...(move === "behind-the-back" ? ["receiving wrist stayed behind the outside-corridor crossover depth boundary"] : []),
-        `normalized knee spread ${kneeSpreadHipWidths.toFixed(2)} hip widths`,
+        `normalized knee spread ${kneeSpreadHipWidths.toFixed(2)} shoulder widths`,
         ...(recentKneeSpreadHipWidths >= config.betweenLegsRecentExtremeKneeSpreadHipWidths
-          ? [`recent knee spread reached ${recentKneeSpreadHipWidths.toFixed(2)} hip widths`] : []),
+          ? [`recent knee spread reached ${recentKneeSpreadHipWidths.toFixed(2)} shoulder widths`] : []),
         wristDepthHipWidths === null ? "receiving wrist depth unavailable" : `receiving wrist depth ${wristDepthHipWidths.toFixed(2)} hip widths`] });
     lastCrossoverTransferMs = observation.timeMs;
   }
@@ -437,7 +527,78 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
     }
   }
 
-  return resolveMoveDetections(found);
+  return found.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || b.confidence - a.confidence);
+}
+
+export function detectMoves(observations: MotionObservation[], config: MoveDetectionConfig = DEFAULT_MOVE_DETECTION_CONFIG): MoveDetection[] {
+  const candidates = detectMoveCandidates(observations, config).flatMap((candidate): MoveDetection[] => {
+    if (candidate.move !== "behind-the-back" && candidate.move !== "between-the-legs") return [candidate];
+    const window = observations.filter((observation) => observation.ball && observation.timeMs >= candidate.startMs &&
+      observation.timeMs <= candidate.endMs);
+    const worldDepths = window.flatMap((observation) => {
+      if (!observation.leftWristWorld || !observation.rightWristWorld || !observation.leftHipWorld ||
+        !observation.rightHipWorld || !observation.leftShoulderWorld || !observation.rightShoulderWorld) return [];
+      const wrist = distance(observation.ball!, observation.leftWrist) <= distance(observation.ball!, observation.rightWrist)
+        ? observation.leftWristWorld : observation.rightWristWorld;
+      const hipDepth = ((observation.leftHipWorld.z ?? 0) + (observation.rightHipWorld.z ?? 0)) / 2;
+      const shoulderWidth = Math.max(0.05, distance3d(observation.leftShoulderWorld, observation.rightShoulderWorld));
+      return [((wrist.z ?? 0) - hipDepth) / shoulderWidth];
+    });
+    if (!worldDepths.length) return [candidate];
+    const worldDepth = median(worldDepths);
+    const shoulderDepthAsymmetries = window.flatMap((observation) => {
+      if (!observation.leftShoulderWorld || !observation.rightShoulderWorld) return [];
+      const shoulderWidth = Math.max(0.05, distance3d(observation.leftShoulderWorld, observation.rightShoulderWorld));
+      return [Math.abs((observation.leftShoulderWorld.z ?? 0) - (observation.rightShoulderWorld.z ?? 0)) / shoulderWidth];
+    });
+    const hipDepthAsymmetries = window.flatMap((observation) => {
+      if (!observation.leftHipWorld || !observation.rightHipWorld ||
+        !observation.leftShoulderWorld || !observation.rightShoulderWorld) return [];
+      const shoulderWidth = Math.max(0.05, distance3d(observation.leftShoulderWorld, observation.rightShoulderWorld));
+      return [Math.abs((observation.leftHipWorld.z ?? 0) - (observation.rightHipWorld.z ?? 0)) / shoulderWidth];
+    });
+    candidate.evidence = [...candidate.evidence,
+      `median controlling-wrist world depth ${worldDepth.toFixed(2)} shoulder widths`,
+      ...(shoulderDepthAsymmetries.length
+        ? [`median shoulder-depth asymmetry ${median(shoulderDepthAsymmetries).toFixed(2)} shoulder widths`] : []),
+      ...(hipDepthAsymmetries.length
+        ? [`median hip-depth asymmetry ${median(hipDepthAsymmetries).toFixed(2)} shoulder widths`] : [])];
+    if (candidate.move === "behind-the-back") {
+      return worldDepth >= config.behindBackFrontWorldDepthVetoShoulderWidths ? [candidate] : [];
+    }
+    const stance = median(window.map((observation) =>
+      Math.abs(observation.leftKnee.x - observation.rightKnee.x) / stanceWidth(observation)));
+    candidate.evidence = [...candidate.evidence,
+      `metric-pose median stance ${stance.toFixed(2)} shoulder widths`];
+    if (worldDepth >= config.betweenLegsFrontWorldDepthVetoShoulderWidths ||
+      stance >= config.betweenLegsFrontWorldDepthOverrideStanceShoulderWidths) return [candidate];
+    // A lateral transfer does not disappear merely because metric pose proves
+    // it occurred in front of the hips. Preserve the event as the generic
+    // front-body class instead of turning a correct crossover into a false
+    // negative after rejecting the more specific BTL interpretation.
+    return [{ ...candidate, move: "crossover",
+      evidence: [...candidate.evidence, "front-of-body metric depth reclassified the transfer as a crossover"] }];
+  });
+  return resolveMoveDetections(candidates).map((candidate): MoveDetection => {
+    if (candidate.move !== "behind-the-back") return candidate;
+    const window = observations.filter((observation) => observation.ball && observation.timeMs >= candidate.startMs &&
+      observation.timeMs <= candidate.endMs);
+    if (!window.length) return candidate;
+    const crossing = window.reduce((nearest, observation) => Math.abs(observation.ball!.x - centerX(observation)) <
+      Math.abs(nearest.ball!.x - centerX(nearest)) ? observation : nearest);
+    // Restrict this refinement to the new metric-pose contract so historical
+    // image-only exports retain their exact behavior.
+    if (!crossing.leftShoulderWorld || !crossing.rightShoulderWorld) return candidate;
+    const crossingStance = Math.abs(crossing.leftKnee.x - crossing.rightKnee.x) / stanceWidth(crossing);
+    const imageHipWidth = Math.max(0.025, distance(crossing.leftHip, crossing.rightHip));
+    const crossingBelowHips = crossing.ball!.y > Math.max(crossing.leftHip.y, crossing.rightHip.y) +
+      imageHipWidth * config.legRegionHipMargin;
+    return crossingBelowHips && crossingStance >= config.betweenLegsCrossingRelabelStanceShoulderWidths
+      ? { ...candidate, move: "between-the-legs",
+        evidence: [...candidate.evidence, `metric-pose crossing stance reached ${crossingStance.toFixed(2)} shoulder widths`] }
+      : candidate;
+  }).filter((candidate) => candidate.move !== "behind-the-back" ||
+    candidate.confidence >= config.minimumBehindBackConfidence);
 }
 
 export function summarizeAnalysis(observations: MotionObservation[]): AnalysisSummary {

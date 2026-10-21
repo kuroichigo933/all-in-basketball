@@ -11,11 +11,12 @@ const clip: ValidationClip = {
   video: "local/ball.mp4", observations: "observations/ball.json", expected: [],
 };
 
-test("exports visible and absent labels while excluding occlusions", () => {
+test("exports visible and absent labels while excluding occlusions and out-of-scope annotations", () => {
   const labels: BallIdentityEvaluationLabel[] = [
     { timeMs: 100, visibility: "visible", box: { x: 0.2, y: 0.3, width: 0.1, height: 0.2 } },
     { timeMs: 200, visibility: "absent" },
     { timeMs: 300, visibility: "occluded" },
+    { timeMs: 400, visibility: "out-of-scope", reason: "no-player", box: { x: 0.6, y: 0.3, width: 0.1, height: 0.2 } },
   ];
   const samples = createBallDatasetSamples(clip, labels);
   assert.deepEqual(samples.map(({ timeMs, visibility }) => ({ timeMs, visibility })), [
@@ -24,6 +25,7 @@ test("exports visible and absent labels while excluding occlusions", () => {
   assert.equal(yoloBallLabel(labels[0]), "0 0.25000000 0.40000000 0.10000000 0.20000000\n");
   assert.equal(yoloBallLabel(labels[1]), "");
   assert.equal(yoloBallLabel(labels[2]), null);
+  assert.equal(yoloBallLabel(labels[3]), null);
   assert.ok(samples.every((sample) => sample.trainingEligible));
 });
 

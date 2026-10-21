@@ -99,7 +99,7 @@ export function requireCalibrationDatasetSplit(split: string): asserts split is 
 }
 
 export function yoloBallLabel(label: BallIdentityEvaluationLabel): string | null {
-  if (label.visibility === "occluded") return null;
+  if (label.visibility === "occluded" || label.visibility === "out-of-scope") return null;
   if (label.visibility === "absent") return "";
   const centerX = label.box.x + label.box.width / 2;
   const centerY = label.box.y + label.box.height / 2;
@@ -113,7 +113,7 @@ export function createBallDatasetSamples(
   requireCalibrationDatasetSplit(clip.split);
   if (!SAFE_ID.test(clip.id)) throw new Error(`Unsafe clip ID for detector dataset: ${clip.id}`);
   return labels.flatMap((label) => {
-    if (label.visibility === "occluded") return [];
+    if (label.visibility === "occluded" || label.visibility === "out-of-scope") return [];
     if (!Number.isSafeInteger(label.timeMs)) throw new Error(`Ball dataset timestamps must be integer milliseconds: ${label.timeMs}`);
     const stem = `${clip.id}-${String(label.timeMs).padStart(6, "0")}`;
     const difficult = label.visibility === "visible" && Math.min(label.box.width, label.box.height) < MINIMUM_TRAINING_BOX_DIMENSION;

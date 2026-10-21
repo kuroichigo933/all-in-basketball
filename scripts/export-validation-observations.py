@@ -31,14 +31,22 @@ BASE_URL = os.environ.get("VALIDATION_BASE_URL", "http://127.0.0.1:3000").rstrip
 async def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as playwright:
+        print(f"launching analyzer at {BASE_URL}", flush=True)
         browser = await playwright.chromium.launch(executable_path=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", headless=True)
         page = await browser.new_page(accept_downloads=True)
+        page.on("console", lambda message: print(f"browser console [{message.type}]: {message.text}", flush=True))
+        page.on("pageerror", lambda error: print(f"browser page error: {error}", flush=True))
+        page.on("requestfailed", lambda request: print(
+            f"browser request failed: {request.url} ({request.failure})", flush=True
+        ))
         videos = sorted(VIDEOS.rglob("*.mp4"))
         if FILTERS:
             videos = [video for video in videos if video.stem in FILTERS]
         await page.goto(f"{BASE_URL}/validation-runner", wait_until="domcontentloaded", timeout=60_000)
+        print(f"loaded {page.url}", flush=True)
         await page.wait_for_timeout(2_000)
         await page.get_by_role("button", name="Upload benchmark").click()
+        print("selected upload benchmark mode", flush=True)
         video_input = page.locator('input[accept^="video/"]')
         await video_input.wait_for(state="attached", timeout=60_000)
         for video in videos:
@@ -48,10 +56,13 @@ async def main():
                 continue
             print(f"processing {video.name}", flush=True)
             await video_input.set_input_files(str(video))
+            print(f"loaded {video.name} into the browser", flush=True)
             analyze = page.get_by_role("button", name="Analyze clip")
             await analyze.wait_for(state="visible")
             await analyze.click(timeout=60_000)
+            print(f"started analysis for {video.name}", flush=True)
             await page.get_by_text("Analysis complete.").wait_for(timeout=600_000)
+            print(f"completed analysis for {video.name}", flush=True)
             async with page.expect_download() as download_info:
                 await page.get_by_role("button", name="Export observations").click()
             download = await download_info.value

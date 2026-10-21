@@ -245,6 +245,7 @@ export default function AITracker() {
   function inferObservation(video: HTMLVideoElement, timeMs: number, inferenceTimestamp: number) {
     const poseResult = poseRef.current!.detectForVideo(video, inferenceTimestamp);
     const points = (poseResult.landmarks[0] ?? []) as Point[];
+    const worldPoints = (poseResult.worldLandmarks[0] ?? []) as Point[];
     const crop = selectPoseBallCrop(points, video.videoWidth, video.videoHeight);
     const detectInCrop = (selectedCrop: NormalizedCrop, timestamp: number): BallMeasurement[] => {
       const canvas = objectCanvasRef.current ?? document.createElement("canvas"); objectCanvasRef.current = canvas;
@@ -286,7 +287,11 @@ export default function AITracker() {
         apparentSize: measurement.apparentSize, appearanceConfidence: measurement.appearanceConfidence,
         identityConfidence: measurement.identityConfidence })),
       leftShoulder: landmark(points, 11), rightShoulder: landmark(points, 12), leftWrist: landmark(points, 15), rightWrist: landmark(points, 16),
-      leftHip: landmark(points, 23), rightHip: landmark(points, 24), leftKnee: landmark(points, 25), rightKnee: landmark(points, 26) };
+      leftHip: landmark(points, 23), rightHip: landmark(points, 24), leftKnee: landmark(points, 25), rightKnee: landmark(points, 26),
+      leftShoulderWorld: landmark(worldPoints, 11), rightShoulderWorld: landmark(worldPoints, 12),
+      leftWristWorld: landmark(worldPoints, 15), rightWristWorld: landmark(worldPoints, 16),
+      leftHipWorld: landmark(worldPoints, 23), rightHipWorld: landmark(worldPoints, 24),
+      leftKneeWorld: landmark(worldPoints, 25), rightKneeWorld: landmark(worldPoints, 26) };
     return { observation, points, modelPass };
   }
 
@@ -453,24 +458,41 @@ export default function AITracker() {
         let callbackId = 0; let nextSampleMs = 0;
         const cleanup = () => { if (callbackId) video.cancelVideoFrameCallback(callbackId); video.removeEventListener("error", failed); video.removeEventListener("ended", complete); video.pause(); };
         const failed = () => { cleanup(); reject(new Error("The browser could not decode the clip.")); };
-        const complete = () => {
-          if (!cancelledRef.current && nextSampleMs <= durationMs) {
-            const mediaTimeMs = video.currentTime * 1000; maximumFrameOffsetMs = Math.max(maximumFrameOffsetMs, Math.abs(mediaTimeMs - nextSampleMs));
-            const { observation, points } = inferObservation(video, nextSampleMs, performance.now()); observations.push(observation);
-            draw(points, observation.ball, observation.ballConfidence); setProgress(durationMs ? nextSampleMs / durationMs : 1);
-          }
-          cleanup(); resolve();
+        const complete = async () => {
+          try {
+            if (!cancelledRef.current && nextSampleMs <= durationMs) {
+              let mediaTimeMs = video.currentTime * 1000;
+              // A slow inference can let playback pass the requested slot. Do
+              // not attach that later decoded image to the earlier label time.
+              if (Math.abs(mediaTimeMs - nextSampleMs) > 50) {
+                await seek(video, nextSampleMs / 1000); mediaTimeMs = video.currentTime * 1000;
+              }
+              maximumFrameOffsetMs = Math.max(maximumFrameOffsetMs, Math.abs(mediaTimeMs - nextSampleMs));
+              const { observation, points } = inferObservation(video, nextSampleMs, performance.now()); observations.push(observation);
+              draw(points, observation.ball, observation.ballConfidence); setProgress(durationMs ? nextSampleMs / durationMs : 1);
+            }
+            cleanup(); resolve();
+          } catch (error) { cleanup(); reject(error); }
         };
-        const processFrame = (_now: number, metadata: VideoFrameCallbackMetadata) => {
+        const processFrame = async (_now: number, metadata: VideoFrameCallbackMetadata) => {
           if (cancelledRef.current) { cleanup(); resolve(); return; }
-          const mediaTimeMs = metadata.mediaTime * 1000;
+          let mediaTimeMs = metadata.mediaTime * 1000;
           if (mediaTimeMs + SAMPLE_INTERVAL_MS / 2 < nextSampleMs) { callbackId = video.requestVideoFrameCallback(processFrame); return; }
-          video.pause(); maximumFrameOffsetMs = Math.max(maximumFrameOffsetMs, Math.abs(mediaTimeMs - nextSampleMs));
-          const { observation, points } = inferObservation(video, nextSampleMs, performance.now());
-          observations.push(observation); draw(points, observation.ball, observation.ballConfidence);
-          setProgress(durationMs ? nextSampleMs / durationMs : 1); nextSampleMs += SAMPLE_INTERVAL_MS;
-          if (nextSampleMs > durationMs) { cleanup(); resolve(); return; }
-          callbackId = video.requestVideoFrameCallback(processFrame); video.play().catch(failed);
+          video.pause();
+          try {
+            // requestVideoFrameCallback can arrive after the 50 ms evidence
+            // bound when inference is slower than media playback. Re-seek the
+            // isolated sample instead of accepting timestamp/image drift.
+            if (Math.abs(mediaTimeMs - nextSampleMs) > 50) {
+              await seek(video, nextSampleMs / 1000); mediaTimeMs = video.currentTime * 1000;
+            }
+            maximumFrameOffsetMs = Math.max(maximumFrameOffsetMs, Math.abs(mediaTimeMs - nextSampleMs));
+            const { observation, points } = inferObservation(video, nextSampleMs, performance.now());
+            observations.push(observation); draw(points, observation.ball, observation.ballConfidence);
+            setProgress(durationMs ? nextSampleMs / durationMs : 1); nextSampleMs += SAMPLE_INTERVAL_MS;
+            if (nextSampleMs > durationMs) { cleanup(); resolve(); return; }
+            callbackId = video.requestVideoFrameCallback(processFrame); video.play().catch(failed);
+          } catch (error) { cleanup(); reject(error); }
         };
         video.addEventListener("error", failed, { once: true }); video.addEventListener("ended", complete, { once: true });
         callbackId = video.requestVideoFrameCallback(processFrame); video.play().catch(failed);

@@ -99,12 +99,17 @@ export function evaluateMoveConfusion(expected: ExpectedMove[], actual: MoveDete
 
 /** Returns timestamp-level class-agnostic matches for substitution diagnostics. */
 export function matchMoveConfusions(expected: ExpectedMove[], actual: MoveDetection[], toleranceMs = 300) {
-  const candidates = expected.flatMap((label, expectedIndex) => actual.flatMap((detection, actualIndex) =>
-    overlaps(label, detection, toleranceMs) ? [{ expectedIndex, actualIndex,
+  // Reserve the maximum set of correct same-class matches first. Otherwise a
+  // simultaneous lower-priority rule can steal a label from a correct rule and
+  // make diagnostics report a substitution that did not affect class metrics.
+  const exact = matchDetections(expected, actual, toleranceMs);
+  const matchedExpected = new Set(exact.pairs.map((pair) => pair.expectedIndex));
+  const matchedActual = new Set(exact.pairs.map((pair) => pair.actualIndex));
+  const pairs: DetectionMatch[] = [...exact.pairs];
+  const candidates = expected.flatMap((label, expectedIndex) => matchedExpected.has(expectedIndex) ? [] : actual.flatMap((detection, actualIndex) =>
+    !matchedActual.has(actualIndex) && overlaps(label, detection, toleranceMs) ? [{ expectedIndex, actualIndex,
       centerDistance: Math.abs(eventCenter(label) - eventCenter(detection)) }] : []))
     .sort((a, b) => a.centerDistance - b.centerDistance || a.expectedIndex - b.expectedIndex || a.actualIndex - b.actualIndex);
-  const matchedExpected = new Set<number>(); const matchedActual = new Set<number>();
-  const pairs: DetectionMatch[] = [];
   for (const candidate of candidates) {
     if (matchedExpected.has(candidate.expectedIndex) || matchedActual.has(candidate.actualIndex)) continue;
     matchedExpected.add(candidate.expectedIndex); matchedActual.add(candidate.actualIndex);

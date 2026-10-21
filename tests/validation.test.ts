@@ -5,7 +5,7 @@ import { parseMoveLabelCsv, segmentMoveLabels } from "../lib/motion/moveLabelCsv
 import { parseMixedImportArgs } from "../scripts/import-mixed-validation.ts";
 import { resolveValidationObservationsDirectory, validationObservationPath } from "../lib/motion/validationObservations.ts";
 import { resolve } from "node:path";
-import { evaluateGates, parseMoveSelection, selectSplit, validateAnalysisExport, validateManifest } from "../lib/motion/validation.ts";
+import { assessHoldoutSourceIsolation, evaluateGates, filterBoundaryExcludedEvents, parseMoveSelection, selectSplit, validateAnalysisExport, validateManifest } from "../lib/motion/validation.ts";
 
 test("parses arbitrary validation source paths", () => {
   assert.deepEqual(parsePrepareArgs(["--input", "D:/clip.mov", "--id", "behind-01", "--move", "behind-the-back"]), { input: "D:/clip.mov", id: "behind-01", move: "behind-the-back", segmentSeconds: 20 });
@@ -37,22 +37,53 @@ test("segments mixed labels without moving boundary-spanning events", () => {
 
 test("parses calibration-only mixed manifest import arguments", () => {
   assert.deepEqual(parseMixedImportArgs(["--csv", "labels.csv", "--source-id", "mixed-01", "--duration-seconds", "84"]), {
-    csv: "labels.csv", sourceId: "mixed-01", cohort: "controlled-front-camera-mixed", durationSeconds: 84, segmentSeconds: 20,
+    csv: "labels.csv", sourceId: "mixed-01", cohort: "controlled-front-camera-mixed", split: "calibration", durationSeconds: 84, segmentSeconds: 20,
     output: "validation/local/manifests/mixed-01.json",
   });
+  assert.equal(parseMixedImportArgs(["--csv", "labels.csv", "--source-id", "holdout-01", "--duration-seconds", "20", "--split", "holdout"]).split, "holdout");
+  assert.throws(() => parseMixedImportArgs(["--csv", "labels.csv", "--source-id", "mixed-01", "--duration-seconds", "20", "--split", "test"]), /split/);
 });
 
-test("keeps calibration and holdout isolated and blocks missing release classes", () => {
+test("blocks release gates when calibration and holdout reuse a source", () => {
   const manifest = validateManifest({ schemaVersion: 2, clips: [
     { id: "a", sourceId: "s", segmentId: "001", cohort: "controlled", split: "calibration", observations: "a.json", expected: [] },
     { id: "b", sourceId: "s", segmentId: "002", cohort: "controlled", split: "holdout", observations: "b.json", expected: [] },
   ] });
   assert.deepEqual(selectSplit(manifest, "calibration").map((clip) => clip.id), ["a"]);
   const metrics = { truePositives: 20, falsePositives: 0, falseNegatives: 0, precision: 1, recall: 1, f1: 1, meets95Percent: true };
-  const gates = evaluateGates([{ move: "behind-the-back", startMs: 0, endMs: 1 }, { move: "between-the-legs", startMs: 2, endMs: 3 }], metrics);
-  assert.equal(gates.controlledTwoClass.status, "pass");
+  const isolation = assessHoldoutSourceIsolation(manifest);
+  assert.equal(isolation.status, "blocked");
+  assert.deepEqual(isolation.overlappingSourceIds, ["s"]);
+  const gates = evaluateGates([{ move: "behind-the-back", startMs: 0, endMs: 1 }, { move: "between-the-legs", startMs: 2, endMs: 3 }], metrics,
+    { split: "holdout", independentHoldout: false });
+  assert.equal(gates.controlledTwoClass.status, "blocked");
   assert.equal(gates.liveThreeMove.status, "blocked");
   assert.equal(gates.fiveClassRelease.status, "blocked");
+});
+
+test("allows holdout gates only when declared calibration and holdout sources are disjoint", () => {
+  const manifest = validateManifest({ schemaVersion: 2, clips: [
+    { id: "a", sourceId: "calibration-source", segmentId: "001", cohort: "controlled", split: "calibration", observations: "a.json", expected: [] },
+    { id: "b", sourceId: "holdout-source", segmentId: "001", cohort: "controlled", split: "holdout", observations: "b.json", expected: [] },
+  ] });
+  const isolation = assessHoldoutSourceIsolation(manifest);
+  assert.equal(isolation.status, "pass");
+  const metrics = { truePositives: 20, falsePositives: 0, falseNegatives: 0, precision: 1, recall: 1, f1: 1, meets95Percent: true };
+  const labels = [{ move: "behind-the-back" as const, startMs: 0, endMs: 1 }, { move: "between-the-legs" as const, startMs: 2, endMs: 3 }];
+  assert.equal(evaluateGates(labels, metrics, { split: "holdout", independentHoldout: true }).controlledTwoClass.status, "pass");
+});
+
+test("does not infer independent holdout or five-class release success from coverage alone", () => {
+  const holdoutOnly = validateManifest({ schemaVersion: 2, clips: [
+    { id: "h", sourceId: "holdout-source", segmentId: "001", cohort: "controlled", split: "holdout", observations: "h.json", expected: [] },
+  ] });
+  assert.equal(assessHoldoutSourceIsolation(holdoutOnly).status, "blocked");
+  const metrics = { truePositives: 100, falsePositives: 0, falseNegatives: 0, precision: 1, recall: 1, f1: 1, meets95Percent: true };
+  const labels = ["crossover", "between-the-legs", "behind-the-back", "hesitation", "in-and-out"]
+    .map((move, index) => ({ move: move as "crossover" | "between-the-legs" | "behind-the-back" | "hesitation" | "in-and-out", startMs: index * 2, endMs: index * 2 + 1 }));
+  assert.equal(evaluateGates(labels, metrics, { split: "calibration", independentHoldout: false }, metrics, metrics).fiveClassRelease.status, "blocked");
+  assert.equal(evaluateGates(labels, metrics, { split: "holdout", independentHoldout: false }, metrics, metrics).fiveClassRelease.status, "blocked");
+  assert.equal(evaluateGates(labels, metrics, { split: "holdout", independentHoldout: true }, metrics, metrics).fiveClassRelease.status, "pass");
 });
 
 test("selects all three live moves for mixed calibration and reports its gate", () => {
@@ -60,7 +91,10 @@ test("selects all three live moves for mixed calibration and reports its gate", 
   assert.throws(() => parseMoveSelection("crossover,unknown"), /Invalid move selection/);
   const metrics = { truePositives: 60, falsePositives: 2, falseNegatives: 2, precision: 60 / 62, recall: 60 / 62, f1: 60 / 62, meets95Percent: true };
   const labels = ["crossover", "between-the-legs", "behind-the-back"].map((move, index) => ({ move: move as "crossover" | "between-the-legs" | "behind-the-back", startMs: index * 2, endMs: index * 2 + 1 }));
-  assert.equal(evaluateGates(labels, metrics, metrics).liveThreeMove.status, "pass");
+  const gates = evaluateGates(labels, metrics, { split: "calibration", independentHoldout: false }, metrics);
+  assert.equal(gates.liveThreeMove.status, "pass");
+  assert.match(gates.liveThreeMove.reason, /calibration gate/);
+  assert.equal(gates.controlledTwoClass.status, "blocked");
 });
 
 test("validates split-aware manifests", () => {
@@ -84,6 +118,22 @@ test("rejects malformed source-of-truth labels and duplicate clips", () => {
   ] }] }), /Invalid expected move/);
 });
 
+test("validates explicit segment-boundary exclusions and filters only event centers inside them", () => {
+  const clip = { id: "a", sourceId: "s", segmentId: "001", cohort: "controlled", split: "calibration", observations: "a.json",
+    labelReview: { protocol: "manual-independent-event-v1", reviewFps: 30, durationMs: 20_000, reviewedLabelCount: 1 },
+    expected: [{ move: "crossover", startMs: 18_000, endMs: 19_000 }],
+    boundaryExclusions: [{ startMs: 19_250, endMs: 20_000, edge: "end" }] } as const;
+  const validated = validateManifest({ schemaVersion: 2, clips: [clip] });
+  assert.deepEqual(filterBoundaryExcludedEvents([
+    { move: "crossover", startMs: 18_000, endMs: 19_000 },
+    { move: "between-the-legs", startMs: 19_300, endMs: 19_900 },
+  ], validated.clips[0]).map((event) => event.move), ["crossover"]);
+  assert.throws(() => validateManifest({ schemaVersion: 2, clips: [{ ...clip,
+    boundaryExclusions: [{ startMs: 19_250, endMs: 19_900, edge: "end" }] }] }), /boundary exclusions/);
+  assert.throws(() => validateManifest({ schemaVersion: 2, clips: [{ ...clip,
+    boundaryExclusions: [{ startMs: 18_000, endMs: 20_000, edge: "end" }] }] }), /Expected move center/);
+});
+
 test("validates observation exports before tuning or evaluation", () => {
   const observation = { timeMs: 0, poseConfidence: 0.8, ballConfidence: 0.7, ball: { x: 0.4, y: 0.6 } };
   const data = { schemaVersion: 2, clip: { id: "clip-a" }, sampleIntervalMs: 100, observations: [observation], labels: [], result: null };
@@ -91,6 +141,18 @@ test("validates observation exports before tuning or evaluation", () => {
   assert.throws(() => validateAnalysisExport(data, "clip-b"), /belongs to/);
   assert.throws(() => validateAnalysisExport({ ...data, observations: [observation, { ...observation, timeMs: 0 }] }), /out-of-order/);
   assert.throws(() => validateAnalysisExport({ ...data, observations: [{ ...observation, ball: { x: 1.1, y: 0.5 } }] }), /ball position/);
+});
+
+test("round-trips finite metric world landmarks and rejects malformed depth data", () => {
+  const observation = { timeMs: 0, poseConfidence: 0.8, ballConfidence: 0.7, ball: { x: 0.4, y: 0.6 },
+    leftWristWorld: { x: -0.22, y: 0.14, z: -0.38, visibility: 0.96 },
+    rightHipWorld: { x: 0.11, y: 0.03, z: 0.07 } };
+  const data = { schemaVersion: 2, sampleIntervalMs: 100, observations: [observation], labels: [], result: null };
+  assert.deepEqual(validateAnalysisExport(data).observations[0].leftWristWorld, observation.leftWristWorld);
+  assert.throws(() => validateAnalysisExport({ ...data, observations: [{ ...observation,
+    leftWristWorld: { x: 0, y: 0, z: Number.NaN } }] }), /world landmark leftWristWorld/);
+  assert.throws(() => validateAnalysisExport({ ...data, observations: [{ ...observation,
+    leftWristWorld: { x: 0, y: 0, visibility: 1.1 } }] }), /world landmark leftWristWorld/);
 });
 
 test("validates optional detector capture metadata", () => {

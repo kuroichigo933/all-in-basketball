@@ -1,5 +1,5 @@
 import type { ExpectedMove, EvaluationMetrics } from "./evaluate.ts";
-import type { AnalysisSummary, MoveName, MotionObservation } from "./types.ts";
+import type { AnalysisSummary, MoveName, MotionObservation, Point } from "./types.ts";
 import type { SamplingDiagnostics } from "./sampling.ts";
 import type { BallIdentityEvaluationLabel } from "./evaluateBall.ts";
 
@@ -13,10 +13,17 @@ export type BallCaptureMetadata = {
   lighting: string;
   hardNegative: boolean;
 };
+export type BoundaryExclusion = {
+  startMs: number;
+  endMs: number;
+  edge: "start" | "end";
+};
 export type ValidationClip = {
   id: string; sourceId: string; segmentId: string; cohort: string; split: ValidationSplit;
   capture?: BallCaptureMetadata;
   labelReview?: { protocol: "manual-independent-event-v1"; reviewFps: number; durationMs: number; reviewedLabelCount: number };
+  /** Explicit source-reviewed intervals containing only partial events cut by segmentation. */
+  boundaryExclusions?: BoundaryExclusion[];
   video?: string; observations: string; expected: ExpectedMove[];
 };
 export type ValidationManifest = { schemaVersion: 2; toleranceMs?: number; clips: ValidationClip[] };
@@ -26,11 +33,19 @@ export type AnalysisExport = {
   ballLabels?: BallIdentityEvaluationLabel[]; result: AnalysisSummary | null; sampling?: SamplingDiagnostics;
 };
 export type GateResult = { status: "pass" | "fail" | "blocked"; reason: string };
+export type HoldoutSourceIsolation = {
+  status: "pass" | "blocked";
+  calibrationSourceIds: string[];
+  holdoutSourceIds: string[];
+  overlappingSourceIds: string[];
+  reason: string;
+};
 export type ValidationReport = {
   split: ValidationSplit; clips: number; processed: number; failures: string[];
   total: EvaluationMetrics; controlledTotal: EvaluationMetrics; liveThreeTotal: EvaluationMetrics;
   byClass: Partial<Record<MoveName, EvaluationMetrics>>;
   coverage: { pose: number; detectedBall: number; trackedBall: number };
+  holdoutSourceIsolation: HoldoutSourceIsolation;
   gates: { controlledTwoClass: GateResult; liveThreeMove: GateResult; fiveClassRelease: GateResult };
 };
 
@@ -88,8 +103,41 @@ export function validateManifest(value: unknown): ValidationManifest {
       !Number.isInteger(clip.labelReview.reviewedLabelCount) || clip.labelReview.reviewedLabelCount !== clip.expected.length)) {
       throw new Error(`Invalid label-review provenance for validation clip: ${clip.id}`);
     }
+    if (clip.boundaryExclusions !== undefined) {
+      if (!Array.isArray(clip.boundaryExclusions)) throw new Error(`Invalid boundary exclusions for validation clip: ${clip.id}`);
+      let previousExclusionEndMs = -1;
+      for (const exclusion of clip.boundaryExclusions) {
+        if (!exclusion || !Number.isFinite(exclusion.startMs) || !Number.isFinite(exclusion.endMs) ||
+          exclusion.startMs < 0 || exclusion.endMs <= exclusion.startMs ||
+          !["start", "end"].includes(exclusion.edge) || exclusion.startMs < previousExclusionEndMs ||
+          exclusion.edge === "start" && exclusion.startMs !== 0 ||
+          exclusion.edge === "end" && clip.labelReview && exclusion.endMs !== clip.labelReview.durationMs) {
+          throw new Error(`Invalid boundary exclusions for validation clip: ${clip.id}`);
+        }
+        if (clip.expected.some((label) => isBoundaryExcludedEvent(label, [exclusion]))) {
+          throw new Error(`Expected move center falls inside a boundary exclusion for validation clip: ${clip.id}`);
+        }
+        previousExclusionEndMs = exclusion.endMs;
+      }
+    }
   }
   return manifest as ValidationManifest;
+}
+
+export function isBoundaryExcludedEvent(
+  event: Pick<ExpectedMove, "startMs" | "endMs">,
+  exclusions: BoundaryExclusion[] = [],
+) {
+  const centerMs = (event.startMs + event.endMs) / 2;
+  return exclusions.some((exclusion) => centerMs >= exclusion.startMs && centerMs <= exclusion.endMs);
+}
+
+/** Keeps partial segment-boundary motion out of both calibration selection and scoring. */
+export function filterBoundaryExcludedEvents<T extends Pick<ExpectedMove, "startMs" | "endMs">>(
+  events: T[],
+  clip: Pick<ValidationClip, "boundaryExclusions">,
+) {
+  return events.filter((event) => !isBoundaryExcludedEvent(event, clip.boundaryExclusions));
 }
 
 export function validateAnalysisExport(value: unknown, expectedClipId?: string): AnalysisExport {
@@ -103,6 +151,11 @@ export function validateAnalysisExport(value: unknown, expectedClipId?: string):
     throw new Error(`Analysis export belongs to ${analysis.clip.id}, not ${expectedClipId}.`);
   }
   let previousTimeMs = -1;
+  const worldPointFields = ["leftShoulderWorld", "rightShoulderWorld", "leftWristWorld", "rightWristWorld",
+    "leftHipWorld", "rightHipWorld", "leftKneeWorld", "rightKneeWorld"] as const;
+  const validWorldPoint = (point: Point) => Number.isFinite(point.x) && Number.isFinite(point.y) &&
+    (point.z === undefined || Number.isFinite(point.z)) &&
+    (point.visibility === undefined || Number.isFinite(point.visibility) && point.visibility >= 0 && point.visibility <= 1);
   for (let index = 0; index < analysis.observations.length; index += 1) {
     const observation = analysis.observations[index];
     if (!observation || !Number.isFinite(observation.timeMs) || observation.timeMs < 0 || observation.timeMs <= previousTimeMs ||
@@ -113,6 +166,12 @@ export function validateAnalysisExport(value: unknown, expectedClipId?: string):
     if (observation.ball && (!Number.isFinite(observation.ball.x) || !Number.isFinite(observation.ball.y) ||
       observation.ball.x < 0 || observation.ball.x > 1 || observation.ball.y < 0 || observation.ball.y > 1)) {
       throw new Error(`Invalid normalized ball position in observation ${index + 1}.`);
+    }
+    for (const field of worldPointFields) {
+      const point = observation[field];
+      if (point !== undefined && (!point || typeof point !== "object" || !validWorldPoint(point))) {
+        throw new Error(`Invalid metric world landmark ${field} in observation ${index + 1}.`);
+      }
     }
     previousTimeMs = observation.timeMs;
   }
@@ -130,14 +189,55 @@ export function parseMoveSelection(value: string, fallback: MoveName[] = CONTROL
   return moves;
 }
 
-export function evaluateGates(labels: ExpectedMove[], controlledMetrics: EvaluationMetrics, liveMetrics: EvaluationMetrics = controlledMetrics, releaseMetrics: EvaluationMetrics = liveMetrics) {
+/**
+ * Establishes source independence from manifest provenance. A holdout-only
+ * manifest cannot prove independence because its calibration sources are not
+ * declared alongside it.
+ */
+export function assessHoldoutSourceIsolation(manifest: ValidationManifest): HoldoutSourceIsolation {
+  const calibrationSourceIds = Array.from(new Set(selectSplit(manifest, "calibration").map((clip) => clip.sourceId))).sort();
+  const holdoutSourceIds = Array.from(new Set(selectSplit(manifest, "holdout").map((clip) => clip.sourceId))).sort();
+  const calibrationSources = new Set(calibrationSourceIds);
+  const overlappingSourceIds = holdoutSourceIds.filter((sourceId) => calibrationSources.has(sourceId));
+  if (!calibrationSourceIds.length) return { status: "blocked", calibrationSourceIds, holdoutSourceIds, overlappingSourceIds,
+    reason: "Manifest must declare calibration sources before holdout source independence can be established." };
+  if (!holdoutSourceIds.length) return { status: "blocked", calibrationSourceIds, holdoutSourceIds, overlappingSourceIds,
+    reason: "Manifest has no holdout sources." };
+  if (overlappingSourceIds.length) return { status: "blocked", calibrationSourceIds, holdoutSourceIds, overlappingSourceIds,
+    reason: `Holdout source IDs overlap calibration: ${overlappingSourceIds.join(", ")}.` };
+  return { status: "pass", calibrationSourceIds, holdoutSourceIds, overlappingSourceIds,
+    reason: "Holdout source IDs are disjoint from every calibration source ID declared in the manifest." };
+}
+
+export function evaluateGates(
+  labels: ExpectedMove[],
+  controlledMetrics: EvaluationMetrics,
+  context: { split: ValidationSplit; independentHoldout: boolean },
+  liveMetrics: EvaluationMetrics = controlledMetrics,
+  releaseMetrics: EvaluationMetrics = liveMetrics,
+) {
   const represented = new Set(labels.map((label) => label.move));
   const controlled = CONTROLLED_MOVE_NAMES.every((move) => represented.has(move));
   const liveThree = LIVE_MOVE_NAMES.every((move) => represented.has(move));
   const allFive = ALL_MOVE_NAMES.every((move) => represented.has(move));
+  const holdoutReady = context.split === "holdout" && context.independentHoldout;
   return {
-    controlledTwoClass: controlled ? { status: controlledMetrics.meets95Percent ? "pass" : "fail", reason: "Evaluation set contains both controlled classes; gate uses only controlled-class predictions." } as GateResult : { status: "blocked", reason: "Evaluation set must contain behind-the-back and between-the-legs labels." } as GateResult,
-    liveThreeMove: liveThree ? { status: liveMetrics.meets95Percent ? "pass" : "fail", reason: "Evaluation set contains crossover, between-the-legs, and behind-the-back; gate uses those three classes." } as GateResult : { status: "blocked", reason: "Evaluation set must contain crossover, between-the-legs, and behind-the-back labels." } as GateResult,
-    fiveClassRelease: allFive ? { status: releaseMetrics.meets95Percent ? "pass" : "fail", reason: "Evaluation set contains all five move classes." } as GateResult : { status: "blocked", reason: "Independent labeled evaluation data do not cover all five move classes." } as GateResult,
+    controlledTwoClass: !controlled
+      ? { status: "blocked", reason: "Evaluation set must contain behind-the-back and between-the-legs labels." } as GateResult
+      : !holdoutReady
+        ? { status: "blocked", reason: "Controlled two-class release gate requires source-independent holdout data; calibration metrics remain diagnostic only." } as GateResult
+        : { status: controlledMetrics.meets95Percent ? "pass" : "fail", reason: "Source-independent holdout contains both controlled classes; gate uses only controlled-class predictions." } as GateResult,
+    liveThreeMove: !liveThree
+      ? { status: "blocked", reason: "Evaluation set must contain crossover, between-the-legs, and behind-the-back labels." } as GateResult
+      : context.split === "calibration"
+        ? { status: liveMetrics.meets95Percent ? "pass" : "fail", reason: "Calibration set contains all three live moves; this is a same-source calibration gate, not release evidence." } as GateResult
+        : !context.independentHoldout
+          ? { status: "blocked", reason: "Live three-move holdout gate requires source independence from calibration." } as GateResult
+          : { status: liveMetrics.meets95Percent ? "pass" : "fail", reason: "Source-independent holdout contains all three live move classes." } as GateResult,
+    fiveClassRelease: !allFive
+      ? { status: "blocked", reason: "Independent labeled evaluation data do not cover all five move classes." } as GateResult
+      : !holdoutReady
+        ? { status: "blocked", reason: "Five-class release gate requires source-independent holdout data; calibration coverage cannot pass it." } as GateResult
+        : { status: releaseMetrics.meets95Percent ? "pass" : "fail", reason: "Source-independent holdout contains all five move classes." } as GateResult,
   };
 }

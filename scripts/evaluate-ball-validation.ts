@@ -1,7 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { evaluateBallIdentity, type BallIdentityMetrics, type BallOcclusionMetrics } from "../lib/motion/evaluateBall.ts";
-import { selectSplit, validateAnalysisExport, validateManifest, type ValidationSplit } from "../lib/motion/validation.ts";
+import type { OnlineBallTrackerConfig } from "../lib/motion/onlineBallTracker.ts";
+import { replayBallTracking } from "../lib/motion/replayBallTracking.ts";
+import { trackBallContinuity } from "../lib/motion/trackBall.ts";
+import { assessHoldoutSourceIsolation, selectSplit, validateAnalysisExport, validateManifest, type ValidationSplit } from "../lib/motion/validation.ts";
 import { resolveValidationObservationsDirectory, validationObservationPath } from "../lib/motion/validationObservations.ts";
 
 export type BallEvaluationArgs = {
@@ -10,6 +13,7 @@ export type BallEvaluationArgs = {
   observationDirs: string[];
   split: ValidationSplit;
   allowIncomplete: boolean;
+  trackerConfig?: string;
 };
 
 function option(argv: string[], name: string, fallback: string) {
@@ -22,12 +26,14 @@ function option(argv: string[], name: string, fallback: string) {
 export function parseBallEvaluationArgs(argv: string[]): BallEvaluationArgs {
   const split = option(argv, "--split", "calibration");
   if (split !== "calibration" && split !== "holdout") throw new Error(`Invalid validation split: ${split}.`);
+  const trackerConfig = option(argv, "--tracker-config", "").trim();
   return {
     manifest: option(argv, "--manifest", "validation/manifest.json"),
     additionalManifests: option(argv, "--additional-manifests", "").split(",").map((value) => value.trim()).filter(Boolean),
     observationDirs: option(argv, "--observation-dirs", "").split(",").map((value) => value.trim()).filter(Boolean),
     split,
     allowIncomplete: argv.includes("--allow-incomplete"),
+    ...(trackerConfig ? { trackerConfig } : {}),
   };
 }
 
@@ -85,23 +91,38 @@ function summarizeReports(reports: EvaluatedClip[]) {
     return { visibleLabels, visibleHits, visibleRecall: visibleLabels ? visibleHits / visibleLabels : null,
       absentLabels, absentFramesWithoutCandidates, negativeRejectionRate: absentLabels ? absentFramesWithoutCandidates / absentLabels : null };
   })() : null;
+  const excludedLabels = reports.reduce((sum, { report }) => sum + report.scope.excludedLabels, 0);
+  const scopeMatchedLabels = reports.reduce((sum, { report }) => sum + report.scope.matchedLabels, 0);
   return {
     evaluatedClips: reports.length,
     tracked: microBallIdentityMetrics(reports.map(({ report }) => report.tracked)),
     raw: rawReports.length === reports.length ? microBallIdentityMetrics(rawReports) : null,
     candidateOracle,
     occlusion: microOcclusion(reports.map(({ report }) => report.occlusion)),
+    scope: {
+      excludedLabels,
+      matchedLabels: scopeMatchedLabels,
+      unmatchedLabels: excludedLabels - scopeMatchedLabels,
+      reasons: { "no-player": reports.reduce((sum, { report }) => sum + report.scope.reasons["no-player"], 0) },
+    },
   };
 }
 
 export function evaluateBallValidation(args: BallEvaluationArgs) {
   const manifestPaths = [args.manifest, ...args.additionalManifests].map((path) => resolve(path));
+  const manifests = manifestPaths.map((path) => validateManifest(JSON.parse(readFileSync(path, "utf8"))));
+  const holdoutSourceIsolation = assessHoldoutSourceIsolation({ schemaVersion: 2,
+    clips: manifests.flatMap((manifest) => manifest.clips) });
   const observationDirectories = args.observationDirs.map((path) => resolveValidationObservationsDirectory(path));
+  const trackerConfigPath = args.trackerConfig ? resolve(args.trackerConfig) : null;
+  const trackerConfig = trackerConfigPath
+    ? JSON.parse(readFileSync(trackerConfigPath, "utf8")) as Partial<OnlineBallTrackerConfig>
+    : null;
   if (observationDirectories.length && observationDirectories.length !== manifestPaths.length) {
     throw new Error("--observation-dirs must provide exactly one directory per manifest.");
   }
   const clipInputs = manifestPaths.flatMap((manifestPath, manifestIndex) => {
-    const manifest = validateManifest(JSON.parse(readFileSync(manifestPath, "utf8")));
+    const manifest = manifests[manifestIndex];
     return selectSplit(manifest, args.split).map((clip) => ({ clip, manifestRoot: dirname(manifestPath),
       observationDirectory: observationDirectories[manifestIndex] }));
   });
@@ -125,15 +146,19 @@ export function evaluateBallValidation(args: BallEvaluationArgs) {
         }
       }
       if (!Array.isArray(labels) || !labels.length) { missingLabels.push(clip.id); continue; }
+      const observations = trackerConfig
+        ? trackBallContinuity(replayBallTracking(data.observations, trackerConfig))
+        : data.observations;
       reports.push({ id: clip.id, sourceId: clip.sourceId, cohort: clip.cohort, labelSource,
-        report: evaluateBallIdentity(labels, data.observations) });
+        report: evaluateBallIdentity(labels, observations) });
     } catch (error) { failures.push(`${clip.id}: ${error instanceof Error ? error.message : String(error)}`); }
   }
   const complete = reports.length === clipInputs.length && failures.length === 0 && incompleteProtocols.length === 0;
   const sourceIds = Array.from(new Set(reports.map((report) => report.sourceId))).sort();
   const cohorts = Array.from(new Set(reports.map((report) => report.cohort))).sort();
   const output = {
-    split: args.split, manifests: manifestPaths, observationDirectories, clips: clipInputs.length, labeledClips: reports.length, complete,
+    split: args.split, manifests: manifestPaths, observationDirectories, trackerConfig: trackerConfigPath, holdoutSourceIsolation,
+    clips: clipInputs.length, labeledClips: reports.length, complete,
     missingLabels, incompleteProtocols, failures, ...summarizeReports(reports),
     bySource: Object.fromEntries(sourceIds.map((sourceId) => [sourceId, summarizeReports(reports.filter((report) => report.sourceId === sourceId))])),
     byCohort: Object.fromEntries(cohorts.map((cohort) => [cohort, summarizeReports(reports.filter((report) => report.cohort === cohort))])),

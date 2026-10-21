@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_MOVE_DETECTION_CONFIG, detectMoves, resolveMoveDetections, summarizeAnalysis } from "../lib/motion/detectMoves.ts";
+import { DEFAULT_MOVE_DETECTION_CONFIG, detectMoveCandidates, detectMoves, resolveMoveDetections, summarizeAnalysis } from "../lib/motion/detectMoves.ts";
 import type { MotionObservation, MoveDetection, MoveName } from "../lib/motion/types.ts";
 
 const frame = (timeMs: number, ballX: number, ballY = 0.62): MotionObservation => ({
@@ -15,15 +15,88 @@ const detection = (move: MoveName, startMs: number, endMs: number, confidence: n
   ({ move, startMs, endMs, confidence, evidence: [] });
 
 test("uses repeat-robust lateral transfer defaults", () => {
-  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.minimumLateralDurationMs, 500);
-  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.behindMaximumKneeSpreadHipWidths, 2.6);
-  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsVeryStrongKneeSpreadHipWidths, 2.68);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.minimumLateralDurationMs, 400);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.behindMaximumKneeSpreadHipWidths, 1.72);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.lateralBetweenLegsMinimumKneeSpreadHipWidths, 1.72);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.lateralBetweenLegsStrongKneeSpreadHipWidths, 1.76);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsVeryStrongKneeSpreadHipWidths, 1.82);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.minimumLegCorridorControlRatio, 0.25);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferBallProximityHipWidths, 1);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.lateralCrossoverMaximumWristDepthHipWidths, -7);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferOutsideCorridorCrossoverMaximumWristDepthHipWidths, -5.8);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferOutsideCorridorBetweenLegsMaximumWristDepthHipWidths, -4);
-  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferCooldownMs, 550);
-  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsRecentExtremeKneeSpreadHipWidths, 2.75);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferCooldownMs, 450);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsRecentExtremeKneeSpreadHipWidths, 1.84);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferRecentStanceWindowMs, 600);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.minimumPlausibleKneeSpreadHipWidths, 1);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.minimumBehindBackConfidence, 0.6);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.behindBackFrontWorldDepthVetoShoulderWidths, -0.9);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsFrontWorldDepthVetoShoulderWidths, -1.2);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsCrossingRelabelStanceShoulderWidths, 1.74);
+});
+
+test("resolved detection is reproducible from exposed rule candidates", () => {
+  const observations = [frame(0, 0.3), frame(250, 0.5), frame(500, 0.7)];
+  assert.deepEqual(detectMoves(observations), resolveMoveDetections(detectMoveCandidates(observations)));
+});
+
+test("metric world depth rejects front-body projections without affecting legacy observations", () => {
+  const withWorldDepth = (observation: MotionObservation, wristDepth: number): MotionObservation => ({
+    ...observation,
+    leftShoulderWorld: { x: -0.25, y: 0, z: 0 }, rightShoulderWorld: { x: 0.25, y: 0, z: 0 },
+    leftHipWorld: { x: -0.15, y: 0.4, z: 0 }, rightHipWorld: { x: 0.15, y: 0.4, z: 0 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: wristDepth }, rightWristWorld: { x: 0.3, y: 0.3, z: wristDepth },
+  });
+  const transfer = [frame(0, 0.3), frame(250, 0.5, 0.49), frame(500, 0.7)];
+  assert.ok(detectMoves(transfer).some((move) => move.move === "behind-the-back"));
+  assert.equal(detectMoves(transfer.map((observation) => withWorldDepth(observation, -0.55)))
+    .some((move) => move.move === "behind-the-back"), false);
+  assert.ok(detectMoveCandidates(transfer.map((observation) => withWorldDepth(observation, -0.55)))
+    .some((move) => move.move === "behind-the-back"));
+  assert.ok(detectMoves(transfer.map((observation) => withWorldDepth(observation, -0.35)))
+    .some((move) => move.move === "behind-the-back"));
+});
+
+test("metric world depth preserves a vetoed between-the-legs transfer as a crossover", () => {
+  const frontMetricTransfer = (observation: MotionObservation): MotionObservation => ({
+    ...observation,
+    leftWrist: { x: 0.5, y: 0.62, z: -0.3, visibility: 0.95 },
+    rightWrist: { ...observation.rightWrist, z: -0.3 },
+    leftKnee: { x: 0.2525, y: 0.75 }, rightKnee: { x: 0.7475, y: 0.75 },
+    leftShoulderWorld: { x: -0.25, y: 0, z: 0 }, rightShoulderWorld: { x: 0.25, y: 0, z: 0 },
+    leftHipWorld: { x: -0.15, y: 0.4, z: 0 }, rightHipWorld: { x: 0.15, y: 0.4, z: 0 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: -1 }, rightWristWorld: { x: 0.3, y: 0.3, z: -1 },
+  });
+  const observations = [
+    frontMetricTransfer(frame(0, 0.3, 0.62)),
+    frontMetricTransfer(frame(250, 0.5, 0.62)),
+    frontMetricTransfer(frame(500, 0.7, 0.62)),
+  ];
+  assert.ok(detectMoveCandidates(observations).some((move) => move.move === "between-the-legs"));
+  const moves = detectMoves(observations);
+  assert.equal(moves.some((move) => move.move === "between-the-legs"), false);
+  const crossover = moves.find((move) => move.move === "crossover");
+  assert.ok(crossover);
+  assert.match(crossover.evidence.join(" "), /reclassified the transfer as a crossover/);
+});
+
+test("metric pose reclassifies a low open-stance crossing without changing image-only exports", () => {
+  const crossing = (observation: MotionObservation, wide: boolean): MotionObservation => ({ ...observation,
+    leftKnee: { x: wide ? 0.23 : 0.42, y: 0.75 }, rightKnee: { x: wide ? 0.77 : 0.58, y: 0.75 },
+    leftShoulderWorld: { x: -0.25, y: 0, z: 0 }, rightShoulderWorld: { x: 0.25, y: 0, z: 0 },
+  });
+  const imageOnly = [frame(0, 0.3, 0.49), frame(250, 0.5, 0.65), frame(500, 0.7, 0.49)];
+  assert.ok(detectMoves(imageOnly).some((move) => move.move === "behind-the-back"));
+  const metricPose = imageOnly.map((observation, index) => crossing(observation, index === 1));
+  assert.ok(detectMoves(metricPose).some((move) => move.move === "between-the-legs"));
+  assert.equal(detectMoves(metricPose).some((move) => move.move === "behind-the-back"), false);
+});
+
+test("rejects a weak behind-the-back fallback below the acceptance floor", () => {
+  const observations = [frame(0, 0.3, 0.49), frame(250, 0.5, 0.49), frame(500, 0.7, 0.49)];
+  assert.ok(detectMoveCandidates(observations).some((move) => move.move === "behind-the-back"));
+  assert.equal(detectMoves(observations, { ...DEFAULT_MOVE_DETECTION_CONFIG, minimumBehindBackConfidence: 1.1 })
+    .some((move) => move.move === "behind-the-back"), false);
 });
 
 test("detects a crossover with timestamps and evidence", () => {
@@ -47,6 +120,26 @@ test("detects between-the-legs only when the middle sample is in the leg region"
   assert.equal(outside.some((move) => move.move === "between-the-legs"), false);
 });
 
+test("keeps between-the-legs anatomy scale invariant for a smaller player", () => {
+  const controlled = (observation: MotionObservation): MotionObservation => ({
+    ...observation,
+    leftWrist: { x: 0.5, y: 0.62, visibility: 0.95 },
+    leftKnee: { x: 0.2, y: 0.75 }, rightKnee: { x: 0.8, y: 0.75 },
+  });
+  const shrinkPoint = (point: MotionObservation["leftHip"]) => ({
+    ...point, x: 0.5 + (point.x - 0.5) * 0.25, y: 0.5 + (point.y - 0.5) * 0.25,
+  });
+  const shrink = (observation: MotionObservation): MotionObservation => ({
+    ...observation,
+    leftWrist: shrinkPoint(observation.leftWrist), rightWrist: shrinkPoint(observation.rightWrist),
+    leftHip: shrinkPoint(observation.leftHip), rightHip: shrinkPoint(observation.rightHip),
+    leftKnee: shrinkPoint(observation.leftKnee), rightKnee: shrinkPoint(observation.rightKnee),
+    ball: observation.ball ? shrinkPoint(observation.ball) : null,
+  });
+  const fullSize = [frame(0, 0.3), controlled(frame(250, 0.5, 0.62)), controlled(frame(500, 0.7, 0.62))];
+  assert.ok(detectMoves(fullSize.map(shrink)).some((move) => move.move === "between-the-legs"));
+});
+
 test("retains temporal between-the-legs evidence when sparse samples interpolate the crossing too high", () => {
   const controlled = (observation: MotionObservation): MotionObservation => ({
     ...observation,
@@ -61,6 +154,35 @@ test("retains temporal between-the-legs evidence when sparse samples interpolate
   assert.ok(moves.some((move) => move.move === "between-the-legs"));
   assert.equal(moves.some((move) => move.move === "behind-the-back"), false);
   assert.ok(moves.find((move) => move.move === "between-the-legs")!.endMs <= 500);
+});
+
+test("uses joint wrist and ball corridor support for a moderate between-the-legs stance", () => {
+  const moderate = (observation: MotionObservation): MotionObservation => ({
+    ...observation,
+    leftWrist: { x: 0.5, y: 0.62, visibility: 0.95 },
+    leftKnee: { x: 0.2525, y: 0.75 }, rightKnee: { x: 0.7475, y: 0.75 },
+  });
+  const moves = detectMoves([
+    moderate(frame(0, 0.3, 0.62)), moderate(frame(250, 0.5, 0.62)), moderate(frame(500, 0.7, 0.62)),
+  ]);
+  const betweenLegs = moves.find((move) => move.move === "between-the-legs");
+  assert.ok(betweenLegs);
+  assert.match(betweenLegs.evidence.join(" "), /simultaneous wrist and measured-ball corridor support/);
+});
+
+test("front controlling-wrist depth vetoes moderate-stance between-the-legs evidence", () => {
+  const front = (observation: MotionObservation): MotionObservation => ({
+    ...observation,
+    leftHip: { ...observation.leftHip, z: 0 }, rightHip: { ...observation.rightHip, z: 0 },
+    leftWrist: { x: 0.5, y: 0.62, z: -1.6, visibility: 0.95 },
+    rightWrist: { ...observation.rightWrist, z: -1.6 },
+    leftKnee: { x: 0.2525, y: 0.75 }, rightKnee: { x: 0.7475, y: 0.75 },
+  });
+  const moves = detectMoves([
+    front(frame(0, 0.3, 0.62)), front(frame(250, 0.5, 0.62)), front(frame(500, 0.7, 0.62)),
+  ]);
+  assert.equal(moves.some((move) => move.move === "between-the-legs"), false);
+  assert.ok(moves.some((move) => move.move === "crossover"));
 });
 
 test("abstains from a lateral crossover when both wrists stay shallow in pose depth", () => {
@@ -124,6 +246,33 @@ test("abstains when one physical transfer has contradictory specific anatomy", (
   assert.deepEqual(resolved, []);
 });
 
+test("retains a decisive behind-the-back candidate over weaker conflicting BTL anatomy", () => {
+  const behind = detection("behind-the-back", 12_300, 13_100, 0.88);
+  const resolved = resolveMoveDetections([
+    behind,
+    detection("between-the-legs", 12_500, 12_900, 0.7),
+  ]);
+  assert.deepEqual(resolved, [behind]);
+});
+
+test("retains a decisive BTL candidate over a weaker conflicting behind fallback", () => {
+  const betweenLegs = detection("between-the-legs", 7_900, 8_700, 0.92);
+  const resolved = resolveMoveDetections([
+    detection("behind-the-back", 7_900, 8_300, 0.69),
+    betweenLegs,
+  ]);
+  assert.deepEqual(resolved, [betweenLegs]);
+});
+
+test("resolves competing specific candidates separated by three 10 Hz samples", () => {
+  const betweenLegs = detection("between-the-legs", 10_500, 11_400, 0.92);
+  const resolved = resolveMoveDetections([
+    detection("behind-the-back", 10_500, 10_900, 0.7),
+    betweenLegs,
+  ]);
+  assert.deepEqual(resolved, [betweenLegs]);
+});
+
 test("deduplicates the same move independent of insertion order and keeps later repetitions", () => {
   const resolved = resolveMoveDetections([
     detection("crossover", 0, 250, 0.7),
@@ -177,6 +326,22 @@ test("uses normalized knee spread to distinguish pose-supported transfers", () =
   assert.ok(detectMoves(transfer(false), poseOnly).some((move) => move.move === "behind-the-back"));
 });
 
+test("uses a recently wide stance when knee-corridor hand state arrives late", () => {
+  const source = { ...frame(0, 0.56, 0.62),
+    leftWrist: { x: 0.25, y: 0.55, visibility: 0.95 }, rightWrist: { x: 0.56, y: 0.62, visibility: 0.95 },
+    leftKnee: { x: 0.1, y: 0.75 }, rightKnee: { x: 0.9, y: 0.75 } };
+  const destination = { ...frame(500, 0.5, 0.62),
+    leftWrist: { x: 0.5, y: 0.62, visibility: 0.95 }, rightWrist: { x: 0.7, y: 0.55, visibility: 0.95 },
+    leftKnee: { x: 0.42, y: 0.75 }, rightKnee: { x: 0.58, y: 0.75 } };
+  const continuation = { ...source, timeMs: 300,
+    leftKnee: { x: 0.42, y: 0.75 }, rightKnee: { x: 0.58, y: 0.75 } };
+  const moves = detectMoves([source, continuation, destination, { ...destination, timeMs: 650 }],
+    { ...DEFAULT_MOVE_DETECTION_CONFIG, lateralTravelHipWidths: 10 });
+  const betweenLegs = moves.find((move) => move.move === "between-the-legs");
+  assert.ok(betweenLegs);
+  assert.match(betweenLegs.evidence.join(" "), /recent wide stance/);
+});
+
 test("keeps consecutive lateral repetitions that share a measured endpoint", () => {
   const moves = detectMoves([
     frame(0, 0.3, 0.49), frame(200, 0.4, 0.49), frame(400, 0.55, 0.49), frame(600, 0.7, 0.49),
@@ -211,6 +376,20 @@ test("uses a wide stance for a between-the-legs crossing below the projected kne
   assert.equal(moves.some((move) => move.move === "behind-the-back"), false);
 });
 
+test("requires path or depth support for a moderate-stance crossing below the knees", () => {
+  const moderate = (observation: MotionObservation): MotionObservation => ({
+    ...observation,
+    leftKnee: { x: 0.235, y: 0.75 }, rightKnee: { x: 0.765, y: 0.75 },
+  });
+  const moves = detectMoves([
+    moderate(frame(0, 0.3, 0.82)),
+    moderate(frame(250, 0.5, 0.82)),
+    moderate(frame(500, 0.7, 0.82)),
+  ]);
+  assert.equal(moves.some((move) => move.move === "between-the-legs"), false);
+  assert.ok(moves.some((move) => move.move === "behind-the-back"));
+});
+
 test("uses normalized wrist depth to distinguish a front-of-body crossover handoff", () => {
   const source = { ...frame(0, 0.62, 0.62), rightWrist: { x: 0.56, y: 0.62, z: 0, visibility: 0.95 } };
   const destination = { ...frame(300, 0.38, 0.62), leftWrist: { x: 0.44, y: 0.62, z: -1.6, visibility: 0.95 } };
@@ -239,30 +418,50 @@ test("pose-supported transfer requires measured ball evidence at the wrist switc
 });
 
 test("detects a pose-supported crossover when measured wrist control switches above the knee corridor", () => {
+  const plausible = (observation: MotionObservation): MotionObservation => ({ ...observation,
+    leftKnee: { x: 0.3, y: 0.75 }, rightKnee: { x: 0.7, y: 0.75 },
+    leftWrist: { x: 0.32, y: 0.42 }, rightWrist: { x: 0.68, y: 0.42 } });
   const transfer = [
     { ...frame(0, 0.32, 0.42), ballSource: "detected" as const },
     { ...frame(200, 0.68, 0.42), ballSource: "detected" as const },
     { ...frame(350, 0.68, 0.42), ballSource: "detected" as const },
-  ];
+  ].map(plausible);
   const poseOnly = { ...DEFAULT_MOVE_DETECTION_CONFIG, lateralTravelHipWidths: 10 };
   const crossover = detectMoves(transfer, poseOnly).find((move) => move.move === "crossover");
   assert.ok(crossover); assert.match(crossover.evidence.join(" "), /control changed between wrists/);
 });
 
 test("pose-supported crossover rejects one-frame wrist-control wobble", () => {
+  const plausible = (observation: MotionObservation): MotionObservation => ({ ...observation,
+    leftKnee: { x: 0.3, y: 0.75 }, rightKnee: { x: 0.7, y: 0.75 },
+    leftWrist: { x: 0.32, y: 0.42 }, rightWrist: { x: 0.68, y: 0.42 } });
   const wobble = [
     { ...frame(0, 0.32, 0.42), ballSource: "detected" as const },
     { ...frame(200, 0.68, 0.42), ballSource: "detected" as const },
     { ...frame(350, 0.32, 0.42), ballSource: "detected" as const },
-  ];
+  ].map(plausible);
   const poseOnly = { ...DEFAULT_MOVE_DETECTION_CONFIG, lateralTravelHipWidths: 10 };
   assert.equal(detectMoves(wobble, poseOnly).some((move) => move.move === "crossover"), false);
+});
+
+test("outside-corridor handoff rejects collapsed lower-body pose geometry", () => {
+  const collapsed = (observation: MotionObservation): MotionObservation => ({
+    ...observation,
+    leftKnee: { x: 0.49, y: 0.75 }, rightKnee: { x: 0.51, y: 0.75 },
+    leftWrist: { x: 0.32, y: 0.42 }, rightWrist: { x: 0.68, y: 0.42 },
+  });
+  const moves = detectMoves([
+    collapsed({ ...frame(0, 0.32, 0.42), ballSource: "detected" as const }),
+    collapsed({ ...frame(200, 0.68, 0.42), ballSource: "detected" as const }),
+    collapsed({ ...frame(350, 0.68, 0.42), ballSource: "detected" as const }),
+  ], { ...DEFAULT_MOVE_DETECTION_CONFIG, lateralTravelHipWidths: 10 });
+  assert.equal(moves.some((move) => move.move === "crossover" || move.move === "between-the-legs" || move.move === "behind-the-back"), false);
 });
 
 test("uses a very wide stance to recover a sparse outside-corridor between-the-legs handoff", () => {
   const wide = (observation: MotionObservation): MotionObservation => ({
     ...observation,
-    leftKnee: { x: 0.23, y: 0.75 }, rightKnee: { x: 0.77, y: 0.75 },
+    leftKnee: { x: 0.21, y: 0.75 }, rightKnee: { x: 0.79, y: 0.75 },
     leftWrist: { x: 0.32, y: 0.42 }, rightWrist: { x: 0.68, y: 0.42 },
   });
   const transfer = [
@@ -304,7 +503,7 @@ test("can use an extreme stance immediately before a sparse outside-corridor han
     pose({ ...frame(200, 0.68, 0.42), ballSource: "detected" as const }, 0.24, 0.76),
     pose({ ...frame(350, 0.68, 0.42), ballSource: "detected" as const }, 0.24, 0.76),
   ], { ...DEFAULT_MOVE_DETECTION_CONFIG, lateralTravelHipWidths: 10,
-    betweenLegsRecentExtremeKneeSpreadHipWidths: 2.8 });
+    betweenLegsRecentExtremeKneeSpreadHipWidths: 1.9 });
   const betweenLegs = moves.find((move) => move.move === "between-the-legs");
   assert.ok(betweenLegs);
   assert.match(betweenLegs.evidence.join(" "), /recent knee spread/);
@@ -334,7 +533,7 @@ test("aligns sparse lateral and pose evidence inside the between-the-legs wrist-
   const depthBand = (observation: MotionObservation): MotionObservation => ({
     ...observation,
     leftHip: { ...observation.leftHip, z: 0 }, rightHip: { ...observation.rightHip, z: 0 },
-    leftKnee: { x: 0.24, y: 0.75 }, rightKnee: { x: 0.76, y: 0.75 },
+    leftKnee: { x: 0.23, y: 0.75 }, rightKnee: { x: 0.77, y: 0.75 },
     leftWrist: { x: 0.32, y: 0.42, z: -0.9 }, rightWrist: { x: 0.68, y: 0.42, z: -0.9 },
   });
   const moves = detectMoves([

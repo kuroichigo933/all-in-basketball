@@ -101,6 +101,7 @@ export function exportBallDataset(args: BallDatasetArgs) {
   requireUniqueBallDatasetClipIds(clipInputs.map(({ clip }) => clip));
   const protocols = new Set<string>();
   let occludedExcluded = 0;
+  let outOfScopeExcluded = 0;
   const prepared = clipInputs.map(({ clip, manifestRoot }) => {
     if (!clip.video) throw new Error(`Validation clip ${clip.id} has no local video path.`);
     const video = resolve(manifestRoot, clip.video);
@@ -112,6 +113,7 @@ export function exportBallDataset(args: BallDatasetArgs) {
     catch { throw new Error(`Capture metadata disagrees between manifest and ball-label sidecar for ${clip.id}.`); }
     if (protocol) protocols.add(protocol);
     occludedExcluded += labels.filter((label) => label.visibility === "occluded").length;
+    outOfScopeExcluded += labels.filter((label) => label.visibility === "out-of-scope").length;
     return { video, labels, clip: { ...clip, ...(resolvedCapture ? { capture: resolvedCapture } : {}) }, samples: createBallDatasetSamples(clip, labels) };
   });
   const samples: BallDetectorDatasetSample[] = prepared.flatMap((item) => item.samples);
@@ -130,11 +132,12 @@ export function exportBallDataset(args: BallDatasetArgs) {
     sourceManifests: manifestPaths.map((manifestPath) => relative(output, manifestPath).replaceAll("\\", "/")),
     protocols: Array.from(protocols).sort(),
     samples,
-    summary: { clips: clipInputs.length, samples: samples.length, trainingEligible, difficultExcluded, visible, absent, occludedExcluded },
+    summary: { clips: clipInputs.length, samples: samples.length, trainingEligible, difficultExcluded, visible, absent, occludedExcluded, outOfScopeExcluded },
     collectionReadiness,
     limitations: [
       "Calibration examples only; do not treat this package as an independent validation set.",
       "Occluded labels are excluded because they are neither positive boxes nor true absent-ball negatives.",
+      "Out-of-scope labels are retained in source sidecars for audit but excluded from live one-player identity metrics and detector datasets.",
       "Extremely small partial boxes are retained under excluded/ for audit but omitted from the default training directories.",
       "Create source-disjoint training and validation partitions only after collecting additional source recordings.",
     ],

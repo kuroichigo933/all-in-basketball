@@ -8,7 +8,7 @@ import type { OnlineBallTrackerConfig } from "../lib/motion/onlineBallTracker.ts
 import { replayBallTracking } from "../lib/motion/replayBallTracking.ts";
 import { assertUsableSampling } from "../lib/motion/sampling.ts";
 import { trackBallContinuity } from "../lib/motion/trackBall.ts";
-import { LIVE_MOVE_NAMES, selectSplit, validateAnalysisExport, validateManifest, type ValidationSplit } from "../lib/motion/validation.ts";
+import { filterBoundaryExcludedEvents, LIVE_MOVE_NAMES, selectSplit, validateAnalysisExport, validateManifest, type ValidationSplit } from "../lib/motion/validation.ts";
 
 function option(name: string, fallback?: string) {
   const index = process.argv.indexOf(name);
@@ -56,7 +56,8 @@ if (process.argv[1]?.endsWith("evaluate-repeatability.ts")) {
 
   const runs = runDirectories.map((runDirectory) => {
     const ballReports: BallIdentityMetrics[] = []; const moveRows: ReturnType<typeof evaluateDetections>[] = [];
-    let oracleVisibleLabels = 0; let oracleVisibleHits = 0; let oracleAvailable = true; const failures: string[] = [];
+    let oracleVisibleLabels = 0; let oracleVisibleHits = 0; let oracleAvailable = true;
+    let scopeExcludedLabels = 0; let noPlayerExclusions = 0; const failures: string[] = [];
     for (const clip of clips) {
       try {
         const observationPath = resolve(runDirectory, `${clip.id}.json`);
@@ -69,12 +70,15 @@ if (process.argv[1]?.endsWith("evaluate-repeatability.ts")) {
         const labels = (JSON.parse(readFileSync(sidecarPath, "utf8")) as { labels?: unknown }).labels;
         const ball = evaluateBallIdentity(labels, observations);
         ballReports.push(ball.tracked);
+        scopeExcludedLabels += ball.scope.excludedLabels;
+        noPlayerExclusions += ball.scope.reasons["no-player"];
         if (ball.candidateOracle.available) {
           oracleVisibleLabels += ball.candidateOracle.visibleLabels;
           oracleVisibleHits += ball.candidateOracle.visibleHits;
         } else oracleAvailable = false;
         const expected = clip.expected.filter((label) => LIVE_MOVE_NAMES.includes(label.move));
-        const actual = detectMoves(observations, config).filter((detection) => LIVE_MOVE_NAMES.includes(detection.move));
+        const actual = filterBoundaryExcludedEvents(detectMoves(observations, config), clip)
+          .filter((detection) => LIVE_MOVE_NAMES.includes(detection.move));
         moveRows.push(evaluateDetections(expected, actual, manifest.toleranceMs));
       } catch (error) {
         failures.push(`${clip.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -82,6 +86,7 @@ if (process.argv[1]?.endsWith("evaluate-repeatability.ts")) {
     }
     const ball = micro(ballReports); const moves = combineEvaluations(moveRows);
     return { id: runDirectory, processed: ballReports.length, failures, ball,
+      scope: { excludedLabels: scopeExcludedLabels, reasons: { "no-player": noPlayerExclusions } },
       candidateOracleRecall: oracleAvailable && oracleVisibleLabels ? oracleVisibleHits / oracleVisibleLabels : null, moves };
   });
   const failed = runs.some((run) => run.failures.length || run.processed !== clips.length || run.candidateOracleRecall === null);
