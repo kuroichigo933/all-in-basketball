@@ -54,8 +54,8 @@ export const DEFAULT_ONLINE_BALL_TRACKER_CONFIG: Readonly<OnlineBallTrackerConfi
   associationSizeWeight: 0.15,
   associationAppearanceWeight: 0.3,
   challengerAppearanceWeight: 0,
-  identityQualityWeight: 0.75,
-  identityOverrideMinimumConfidence: 0.85,
+  identityQualityWeight: 0.5,
+  identityOverrideMinimumConfidence: 0.5,
   measurementCorrectionGain: 1,
   velocityCorrectionGain: 0.35,
 };
@@ -187,12 +187,20 @@ export class OnlineBallTracker {
     }).filter((candidate) => candidate.distance <= gate).sort((a, b) => b.score - a.score);
     const selected = candidates[0];
 
+    // Use continuity only to break near-ties. A real bounce can reverse
+    // direction in one sample, so stronger evidence must still win anywhere.
+    const overrideScore = (measurement: BallMeasurement) => {
+      const distance = Math.hypot(measurement.point.x - predicted.x, measurement.point.y - predicted.y);
+      return (measurement.identityConfidence ?? 0) + 0.05 * Math.max(0, 1 - distance / gate);
+    };
     const identityOverride = measurements.filter((measurement) =>
       (measurement.identityConfidence ?? 0) >= this.config.identityOverrideMinimumConfidence)
-      .sort((a, b) => (b.identityConfidence ?? 0) - (a.identityConfidence ?? 0))[0];
+      .sort((a, b) => overrideScore(b) - overrideScore(a))[0];
     if (identityOverride) {
-      const residual = { x: identityOverride.point.x - predicted.x, y: identityOverride.point.y - predicted.y };
-      const proposedVelocity = { x: residual.x / dtSeconds, y: residual.y / dtSeconds };
+      // The residual is the *error* in our velocity prediction. Treating it
+      // as velocity made a constant-speed track stop every other frame.
+      const proposedVelocity = { x: (identityOverride.point.x - this.point.x) / dtSeconds,
+        y: (identityOverride.point.y - this.point.y) / dtSeconds };
       const proposedSpeed = Math.hypot(proposedVelocity.x, proposedVelocity.y);
       const velocityScale = proposedSpeed > this.maxSpeedPerSecond ? this.maxSpeedPerSecond / proposedSpeed : 1;
       this.point = { ...identityOverride.point };

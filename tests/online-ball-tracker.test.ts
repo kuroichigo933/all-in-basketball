@@ -194,7 +194,7 @@ test("uses repeat-robust challenger thresholds in the live default", () => {
     velocityGain: DEFAULT_ONLINE_BALL_TRACKER_CONFIG.velocityCorrectionGain,
   }, { motionConfidence: 0.2, motionSize: 0.035, colorConfidence: 0.25, immediateDistance: 0.3,
     sizeWeight: 0.15, appearanceWeight: 0.3, challengerAppearanceWeight: 0,
-    identityQualityWeight: 0.75, identityOverride: 0.85,
+    identityQualityWeight: 0.5, identityOverride: 0.5,
     measurementGain: 1, velocityGain: 0.35 });
 });
 
@@ -264,5 +264,25 @@ test("can immediately recover a distant calibration-ranker identity", () => {
     { point: { x: 0.22, y: 0.5 }, confidence: 0.8, source: "motion", identityConfidence: 0.1 },
     { point: { x: 0.75, y: 0.6 }, confidence: 0.02, source: "motion", identityConfidence: 0.98 },
   ]);
-  assert.ok(recovered); assert.ok(recovered.point.x > 0.7); assert.ok(recovered.confidence > 0.7);
+  assert.ok(recovered); assert.ok(recovered.point.x > 0.7); assert.ok(recovered.confidence > 0.45);
+});
+test("a near tie follows the predicted path but stronger evidence can reverse the ball", () => {
+  const tracker = new OnlineBallTracker();
+  const ball = (x: number, identityConfidence: number) => ({
+    point: { x, y: 0.5 }, source: "detected" as const, confidence: 0.8, identityConfidence,
+  });
+  tracker.seed(0, { x: 0.3, y: 0.5 });
+  tracker.update(100, [ball(0.4, 0.9)]);
+  assert.equal(tracker.update(200, [ball(0.3, 0.83), ball(0.5, 0.8)])?.point.x, 0.5);
+  assert.equal(tracker.update(300, [ball(0.4, 0.95), ball(0.6, 0.8)])?.point.x, 0.4);
+});
+
+test("constant velocity survives consecutive identity updates followed by an occlusion", () => {
+  const tracker = new OnlineBallTracker();
+  tracker.seed(0, { x: 0.2, y: 0.5 });
+  for (const t of [100, 200]) tracker.update(t, [{ point: { x: 0.2 + t / 2000, y: 0.5 },
+    confidence: 0.8, source: "detected", identityConfidence: 0.99 }]);
+  const prediction = tracker.update(300, []);
+  assert.ok(prediction?.predicted);
+  assert.ok(Math.abs(prediction.point.x - 0.35) < 1e-6);
 });

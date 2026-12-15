@@ -16,16 +16,16 @@ const detection = (move: MoveName, startMs: number, endMs: number, confidence: n
 
 test("uses repeat-robust lateral transfer defaults", () => {
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.minimumLateralDurationMs, 400);
-  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.behindMaximumKneeSpreadHipWidths, 1.72);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.behindMaximumKneeSpreadHipWidths, 1.76);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.lateralBetweenLegsMinimumKneeSpreadHipWidths, 1.72);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.lateralBetweenLegsStrongKneeSpreadHipWidths, 1.76);
-  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsVeryStrongKneeSpreadHipWidths, 1.82);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsVeryStrongKneeSpreadHipWidths, 1.8);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.minimumLegCorridorControlRatio, 0.25);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferBallProximityHipWidths, 1);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.lateralCrossoverMaximumWristDepthHipWidths, -7);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferOutsideCorridorCrossoverMaximumWristDepthHipWidths, -5.8);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferOutsideCorridorBetweenLegsMaximumWristDepthHipWidths, -4);
-  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferCooldownMs, 450);
+  assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferCooldownMs, 300);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.betweenLegsRecentExtremeKneeSpreadHipWidths, 1.84);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.poseTransferRecentStanceWindowMs, 600);
   assert.equal(DEFAULT_MOVE_DETECTION_CONFIG.minimumPlausibleKneeSpreadHipWidths, 1);
@@ -38,6 +38,22 @@ test("uses repeat-robust lateral transfer defaults", () => {
 test("resolved detection is reproducible from exposed rule candidates", () => {
   const observations = [frame(0, 0.3), frame(250, 0.5), frame(500, 0.7)];
   assert.deepEqual(detectMoves(observations), resolveMoveDetections(detectMoveCandidates(observations)));
+});
+
+test("metric handoff uses sustained wrist depth and rejects an above-hip pass", () => {
+  const transfer = [0.3, 0.35, 0.46, 0.56, 0.65, 0.7].map((x, i) => ({
+    ...frame(i * 100, x, 0.49),
+    leftShoulderWorld: { x: -0.25, y: 0, z: 0 }, rightShoulderWorld: { x: 0.25, y: 0, z: 0 },
+    leftHipWorld: { x: -0.15, y: 0.4, z: 0 }, rightHipWorld: { x: 0.15, y: 0.4, z: 0 },
+    leftKneeWorld: { x: -0.4, y: 0.8, z: 0 }, rightKneeWorld: { x: 0.4, y: 0.8, z: 0 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: i === 2 ? 0 : -0.65 },
+    rightWristWorld: { x: 0.3, y: 0.3, z: -0.65 },
+  }));
+  assert.equal(detectMoves(transfer)[0]?.move, "crossover");
+  const highPass = transfer.map((item) => ({ ...item, ball: { ...item.ball!, y: 0.44 } }));
+  assert.equal(detectMoves(highPass).length, 0);
+  const unmeasured = transfer.map((item) => ({ ...item, ballSource: "interpolated" as const }));
+  assert.equal(detectMoves(unmeasured).length, 0);
 });
 
 test("metric world depth rejects front-body projections without affecting legacy observations", () => {

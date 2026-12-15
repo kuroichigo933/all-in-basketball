@@ -14,17 +14,17 @@ Frames must meet pose and ball-confidence thresholds. Lateral moves require meas
 - **Hesitation:** visible approach motion is followed by a sustained low-travel interval near a wrist. A stationary hold alone is not sufficient.
 - **In-and-out:** the ball moves inward, reverses to its original side, and finishes near the same-side wrist.
 
-The stance-aware transfer path is deliberately provisional. The ball remains a 2D detection, but metric pose landmarks now provide a controlling-wrist depth cue relative to shoulder width. They do not provide true ball depth. Conflicting between-the-legs and behind-the-back evidence near the same time causes abstention, and a more specific transfer suppresses a crossover fallback.
+With at least four usable metric samples near a lateral candidate, the detector checks for measured ball travel on both sides of the hips and a low point. Median knee span in world and image space and wrist depth refine the candidate class. A narrow side-on view can still be ambiguous. The stance-aware transfer path is deliberately provisional. The ball remains a 2D detection, but metric pose landmarks now provide a controlling-wrist depth cue relative to shoulder width. They do not provide true ball depth. Conflicting between-the-legs and behind-the-back evidence near the same time causes abstention, and a more specific transfer suppresses a crossover fallback.
 
 Confidence is a heuristic score assembled from observation quality and rule margins. It is not a calibrated probability. Evidence strings expose which conditions triggered a result.
 
 ## Live behavior
 
-The live detector reads a rolling four-second history. `selectCompletedLiveMove` waits 400 ms for adjacent detector windows to settle, accepts events no more than one second old, identifies a physical repetition by interval timing, and prevents duplicate counts. Only crossover, between-the-legs, and behind-the-back are shown as live MVP move events.
+The live detector reads a rolling four-second history. `LiveSession` is shared with the `--live` benchmark. The last part of a clip can contain a real move that has not yet settled. Replay does not invent more samples to count it. `selectCompletedLiveMove` waits 400 ms for adjacent detector windows to settle, accepts events no more than one second old, identifies a physical repetition by interval timing, and prevents duplicate counts. Only crossover, between-the-legs, and behind-the-back are shown as live MVP move events.
 
 Temporary ball loss does not immediately reset the session. The online tracker can predict for approximately 500 ms with decaying confidence, but predicted endpoints are not allowed to establish a completed lateral move.
 
-The camera preview uses the browser's native frame rate, analyzed observations target 100 ms spacing, and React tracking metrics update every 250 ms. Learned ball detection performs at most one cropped object-model pass per observation: after a primary crop miss, the next observation uses a tighter dribble-zone crop. Pixel candidates and the rolling tracker still run on every analyzed observation, so the scheduled retry does not reset temporal state.
+The camera preview uses the browser's native frame rate, camera analysis uses an 80 ms minimum interval and benchmark frames target 100 ms spacing, and React tracking metrics update every 250 ms. Learned ball detection performs at most one cropped object-model pass per observation: after a primary crop miss, the next observation uses a tighter dribble-zone crop. Pixel candidates and the rolling tracker still run on every analyzed observation, so the scheduled retry does not reset temporal state.
 
 ## Tuning and evaluation
 
@@ -32,14 +32,7 @@ Thresholds are supplied through `MoveDetectionConfig`; the grid search does not 
 
 Move evaluation reserves maximum-cardinality same-class matches before reporting cross-class substitutions, then minimizes event-center timing error. This prevents a broad or incorrect detection in a rapid sequence from consuming the only valid neighbor match. Explicit `boundaryExclusions` may remove only source-reviewed partial events at a segment edge; their centers must not contain expected labels, and excluded detections remain visible in diagnostics. Tuning, evaluation, and repeatability apply the same exclusions. `validate:moves -- --diagnostics` also includes matched events, suppressed raw candidates, and unmatched event evidence; diagnostics never modify labels.
 
-The latest controlled calibration result on the real two-class cohort is:
-
-| Metric | Result |
-|---|---:|
-| Current consumed controlled precision | 0.844156 |
-| Current consumed controlled recall | 0.928571 |
-| Current consumed controlled F1 | 0.884354 |
-| True positives / false positives / false negatives | 65 / 12 / 5 |
+See [benchmark results](benchmark-results.md) for current live-replay metrics and the archived whole-clip results.
 
 The controlled gate requires both behind-the-back and between-the-legs to be represented, micro precision and recall of at least 0.95, a `holdout` split, and source IDs disjoint from calibration sources declared in the same assembled manifest. The current consumed two-class replay does not meet the numerical threshold, and shared source IDs independently keep the release gate blocked. A holdout-only manifest cannot prove independence, and a blocked holdout gate exits unsuccessfully. The five-class release gate remains blocked until new independent holdout labels exist for all five moves.
 
@@ -49,7 +42,7 @@ Synthetic tests verify rule mechanics but do not count as accuracy evidence. No 
 
 The original first-84-second mixed manifest contained 30 crossover, 19 between-the-legs, and 22 behind-the-back CSV intervals. Independent decoded-frame review of all five segments first replaced stale rapid blocks, then a second discrepancy pass removed fixed-timer subdivisions without a separate completed transfer. The ignored adjudicated manifest contains 67 labels: 26 crossover, 22 between-the-legs, and 19 behind-the-back. Two partial end-of-segment intervals are explicitly excluded and reported separately. All clips remain calibration data because tracker, ranker, anatomy, threshold, diagnostics, and label-review choices used this source.
 
-The earlier fixed A/B exports produced 67 TP, 2 FP, and 0 FN, but fresh current-pipeline exports did not reproduce that result. The current runtime preserves metric-vetoed front-body transfers as crossovers and produces 64 TP, 9 FP, and 3 FN: live-three precision 0.876712, recall 0.955224, and F1 0.914286. This is consumed calibration evidence and the 95% calibration gate currently fails on precision.
+The earlier fixed A/B exports produced 67 TP, 2 FP, and 0 FN, but fresh current-pipeline exports did not reproduce that result. The previous whole-clip run preserved metric-vetoed front-body transfers as crossovers and produces 64 TP, 9 FP, and 3 FN: live-three precision 0.876712, recall 0.955224, and F1 0.914286. This is consumed calibration evidence and the 95% calibration gate currently fails on precision.
 
 Runtime counting remains tied to complete observed transfers rather than fixed timer intervals. All six current rapid-label groups pass the transition-count audit on both replays. The broader full-clip audit still requests review because clip 000 has low usable motion coverage and some run-dependent track transitions lack a one-to-one label anchor; these are retained as diagnostics rather than auto-created labels.
 
@@ -61,4 +54,4 @@ Reviewed sidecars also record the loaded video duration. Apply one or more compl
 
 Validation manifests reject duplicate clip IDs, duplicate source/segment pairs, invalid tolerances, unsupported moves, and overlapping or unsorted expected intervals. Before tuning or evaluation, analysis exports are also runtime-validated for schema, clip identity, sample ordering, confidence bounds, and normalized ball coordinates. Type assertions alone are not treated as evidence integrity.
 
-The evaluator reports `liveThreeTotal` separately from global five-class output. Predictions of hesitation or in-and-out do not contaminate the live-three gate, while they remain visible in the global report. Diagnostic mode now evaluates the same post-filtered detector as normal mode instead of bypassing metric depth handling. The current live-three calibration gate fails at 0.876712 precision despite 0.955224 recall, and cannot become release evidence until a new untouched labeled recording is evaluated once.
+The evaluator reports `liveThreeTotal` separately from global five-class output. Predictions of hesitation or in-and-out do not contaminate the live-three gate, while they remain visible in the global report. Diagnostic mode now evaluates the same post-filtered detector as normal mode instead of bypassing metric depth handling. See [benchmark results](benchmark-results.md) for the latest live-replay results. Calibration cannot substitute for a new untouched labeled recording.

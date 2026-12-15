@@ -64,8 +64,41 @@ export function scoreBallCandidateIdentity(measurement: BallMeasurement, pose: B
   return 1 / (1 + Math.exp(-logit));
 }
 
-export function rankBallCandidates<T extends BallMeasurement>(measurements: T[], pose: BallCandidatePoseContext) {
-  return measurements.map((measurement) => ({ ...measurement, identityConfidence: scoreBallCandidateIdentity(measurement, pose) }));
+export function rankBallCandidates<T extends BallMeasurement>(measurements: T[], pose: BallCandidatePoseContext,
+  model: CalibratedBallCandidateRanker = CALIBRATED_BALL_CANDIDATE_RANKER) {
+  const hasPatches = measurements.some((candidate) => candidate.detectorId === "ball-patch-v1");
+  return measurements.map((item) => {
+    const prior = scoreBallCandidateIdentity(item, pose, model);
+    if (!hasPatches) {
+      // A full-size learned box should not lose to a tiny body fragment
+      // merely because the fragment is near a familiar screen coordinate.
+      const learned = item.source === "detected" && (item.apparentSize ?? 0) >= 0.035 &&
+        (item.confidence >= 0.35 || measurements.some((other) => other.source !== "detected" &&
+          other.confidence >= 0.15 && distance(item.point, other.point) <= (item.apparentSize ?? 0) * 0.5));
+      return { ...item, identityConfidence: learned ? 0.9 + item.confidence * 0.1 : prior * 0.9 };
+    }
+    // The pose ranker has never seen patch logits. Compare their independent
+    // evidence instead of treating the two as equivalent detector scores.
+    const patch = item.detectorId === "ball-patch-v1";
+    const size = item.apparentSize ?? 0;
+    const near = measurements.filter((other) => other !== item &&
+      distance(other.point, item.point) < Math.max(other.apparentSize ?? 0, size) * 0.54);
+    const corroborated = near.some((other) => other.source === "detected" &&
+      other.detectorId !== "ball-patch-v1" && (other.apparentSize ?? 0) > 0.032);
+    const color = near.some((other) => other.source === "color" && other.confidence > 0.18 &&
+      (other.apparentSize ?? 0) > 0.026);
+    const motion = near.some((other) => other.source === "motion" && (other.apparentSize ?? 0) > 0.02);
+    const wrist = Math.min(distance(item.point, pose.leftWrist), distance(item.point, pose.rightWrist));
+    const proximity = Math.max(0, 1 - wrist / 0.17);
+    // The object model supplies semantic evidence the grayscale patch
+    // classifier lacks. Tiny boxes still need support from other cues.
+    const base = patch ? 0.52 : item.source === "detected" && size > 0.032 ? 0.9
+      : item.source === "color" && size > 0.033 ? 0.23 : 0.15;
+    const evidence = base + item.confidence * 0.39 + proximity * 0.13 + (patch ? 0 : prior * 0.22) +
+      Number(corroborated) * 0.26 + Number(color) * 0.16 + Number(motion) * 0.12;
+    const identityConfidence = 1 / (1 + Math.exp((0.83 - evidence) * 7));
+    return { ...item, identityConfidence };
+  });
 }
 
 export function poseContextFromObservation(observation: MotionObservation): BallCandidatePoseContext {

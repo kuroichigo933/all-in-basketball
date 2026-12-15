@@ -80,13 +80,19 @@ def load_rows(datasets: list[tuple[Path, Path]]) -> tuple[list[tuple[str, list[l
             labels_path = manifest_path.parent / "labels" / "ball" / f"{clip['id']}.json"
             labels = json.loads(labels_path.read_text(encoding="utf-8"))["labels"]
             observations = json.loads((observations_directory / f"{clip['id']}.json").read_text(encoding="utf-8"))["observations"]
-            for label in (item for item in labels if item["visibility"] == "visible"):
+            for label in (item for item in labels if item["visibility"] in {"visible", "absent"}):
                 observation = min(observations, key=lambda item: abs(item["timeMs"] - label["timeMs"]))
                 if abs(observation["timeMs"] - label["timeMs"]) > 60:
                     continue
                 candidates = observation.get("ballCandidates", [])
+                if not candidates:
+                    continue
+                if label["visibility"] == "absent":
+                    rows.append((clip["id"], [features(candidate, observation) for candidate in candidates],
+                                 [False] * len(candidates)))
+                    continue
                 errors = [center_error_radii(candidate, label["box"]) for candidate in candidates]
-                if not errors or min(errors) > 1.25:
+                if min(errors) > 1.25:
                     continue
                 rows.append((clip["id"], [features(candidate, observation) for candidate in candidates],
                              [error <= 1.25 for error in errors]))
@@ -115,12 +121,16 @@ def train(rows: list[tuple[str, list[list[float]], list[bool]]], epochs: int) ->
     with torch.no_grad():
         offset = 0
         scores = model((inputs - mean) / standard_deviation).squeeze(1)
+        positive_frames = 0
         for _, frame, frame_targets in rows:
             selected = int(torch.argmax(scores[offset:offset + len(frame)]))
-            hits += int(frame_targets[selected])
+            if any(frame_targets):
+                positive_frames += 1
+                hits += int(frame_targets[selected])
             offset += len(frame)
     return model, mean, standard_deviation, {
-        "candidateCoveredFrames": len(rows), "top1Hits": hits, "top1Rate": hits / len(rows),
+        "candidateCoveredFrames": positive_frames, "negativeFrames": len(rows) - positive_frames,
+        "top1Hits": hits, "top1Rate": hits / positive_frames,
         "candidateSamples": len(targets), "positiveSamples": int(sum(targets)), "loss": float(loss),
     }
 

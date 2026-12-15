@@ -1,6 +1,53 @@
 # Benchmark Results
 
-## Real move-validation cohort
+## Live MVP calibration | 2026-12-15
+
+This section supersedes the archived results below. No source-independent holdout was used. Three local Edge runs (A/B/C) regenerated observations for ten calibration clips in color and on grayscale conversions. A fourth run (D) reprocessed all ten color clips with the final ranking and motion tie-break. All C/D exports passed sampling and schema validation. Runs A/B used the previous upload export format; C/D preserve online positions before future gap filling. A allowed up to half a slot of early sampling; B/C/D wait for the target frame within 1 ms or account for late frames. Changes reflect the whole pipeline.
+
+| Visible ball positions (hits) | A baseline | B patch model | C browser | C final ranking replay | D final browser |
+|---|---:|---:|---:|---:|---:|
+| Original color schedule | 70/78 | 73/78 | 73/78 | 73/78 | 73/78 |
+| Extra color checks | 103/154 | 133/154 | 136/154 | 141/154 | 141/154 |
+| Original grayscale schedule | 64/78 | 70/78 | 70/78 | 71/78 | Not run |
+| Extra grayscale checks | 81/154 | 123/154 | 126/154 | 126/154 | Not run |
+
+Color D: original controlled 52/56, mixed 21/22, combined precision and recall 93.6%. Extra controlled 74/81, mixed 67/73, combined precision and recall 91.6%. Raw and tracked hit counts agree. One absent frame was rejected. All five full occlusions still returned measurements, suggesting distractor risk. Of the 13 extra misses, eight had a candidate within the scoring radius and five had none. Broad pose and conflicting-motion filters lost genuine transfers and were not retained. Replay uses saved proposals; it cannot reproduce changes to future crop or pixel priors after selection changes.
+
+The original schedule overlaps patch training (76 eligible boxes) and ranker training. Additional approximate boxes were marked from offline frame sheets, without using predictions: whole seconds starting at 1s for controlled segments, half seconds starting at 0.5s every second for mixed. Only visible positions with a player were marked. The extra checks informed development but were not training inputs. Both use the same 1.25-radius criterion. Neither these checks nor grayscale conversions are independent validation. The dataset lacks actual black basketballs and sufficient no-ball examples.
+
+| Live replay, final ranking | TP / FP / FN | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|
+| Mixed color D, first 84s | 60 / 1 / 7 | 98.4% | 89.6% | 93.8% |
+| Controlled color D, five calibration segments | 38 / 6 / 17 | 86.4% | 69.1% | 76.8% |
+| Mixed grayscale C replay | 57 / 7 / 10 | 89.1% | 85.1% | 87.0% |
+| Controlled grayscale C replay | 37 / 7 / 18 | 84.1% | 67.3% | 74.7% |
+
+Mixed color crossover 26/0/0, between-the-legs 20/1/2, behind-the-back 14/0/5 (TP/FP/FN). The original A live-window baseline was 61/12/6 on mixed and 34/13/21 on controlled. Across color sets, extra calls fell from 25 to 7 and correct calls rose from 95 to 98. C final ranking replay scored 60/1/7 mixed and 37/5/18 controlled. The 400 ms settling delay means the final move in a segment may not be shown.
+
+As a separate diagnostic, `--continuous` replays pre-association proposals through a single tracking session across adjacent, reviewed calibration clips. It preserves the supplied labels and boundary exclusions. It does not restore vision-model state across cuts, change the main scores, or affect release gates. On D's 841 samples from the mixed recording it scored 62/2/5 (96.9% precision, 92.5% recall). Two behind-the-back labels were classified as between-the-legs, at 63.0 and 76.6 seconds. The other misses began at 54.5, 66.0 and 69.1 seconds.
+
+Source review needed: `between-legs-01-002` at 12.5–13.4 s and `mixed-moves-01-003` at 6.0–7.0 and 9.1–9.9 s appear to include same-side dribbles in transfer labels. The latter two correspond to 01:06–01:07 and 01:09.1–01:09.9 on the mixed recording. No labels, tolerances or exclusions were changed. Re-review complete runs before revising labels, separately from predictions.
+
+Desktop Edge simulated camera: 88 → 201 → 322 samples at 12 FPS. The script checked portrait and landscape bounds, pause/resume, camera release, and export agreement with counters. This is not measured phone accuracy.
+
+### Reproduce the calibration measurements
+
+The commands below score the browser positions from D. Omit `--diagnostic-labels` to score original labels. Substitute `validation/manifest.json` and remove `--continuous` in the move command for the nonconsecutive controlled set. For final ranking replay on `dec-gray-c` or `dec-color-c`, add `--tracker-config validation/local/dec-runtime.json` for ball scoring or `--ball-config validation/local/dec-runtime.json` for moves. The local configuration contains `{}` to request current defaults. A failed live gate returns exit code 1 even when processing completed successfully.
+
+```powershell
+$run = 'validation/local/repeatability/dec-color-d'
+$mixed = 'validation/local/manifests/mixed-moves-01-adjudicated-v2.json'
+npm run validation:ball -- --manifest validation/manifest.json --additional-manifests $mixed --observation-dirs "$run,$run" --split calibration --diagnostic-labels validation/local/dec-check.json
+npm run validate:moves -- --manifest $mixed --observations-dir $run --split calibration --live --continuous --diagnostics
+npm run validation:ball-dataset -- --manifest validation/manifest.json --additional-manifests $mixed --output validation/local/ball-dataset/dec-train
+python scripts/train-ball-patch.py --dataset validation/local/ball-dataset/dec-train --output validation/local/patch-rebuild.json
+```
+
+The patch trainer uses local FFmpeg, NumPy and CPU PyTorch. The browser loads only the JSON parameters. The optional custom TFLite detector remains separate. No video or per-frame clip labels are bundled.
+
+## Archive: prior real move-validation cohort
+
+The remainder of this document refers to earlier versions of the pipeline, not the current camera benchmark.
 
 Two supplied HEVC recordings were converted locally into nine browser-compatible, 20-second-or-shorter 720p30 H.264 segments: four behind-the-back and five between-the-legs. Every complete visible repetition was labeled independently of detector predictions, yielding 125 move intervals after source review. Partial events crossing segment boundaries were excluded.
 
@@ -115,15 +162,17 @@ The current default pipeline produced:
 |---|---:|
 | Visible labels localized by promoted replay | 55 / 56 |
 | Promoted replay precision / recall / F1 | 0.982143 / 0.982143 / 0.982143 |
+| Controlled labels before cross-detector center fusion | 54 / 56 |
+| Combined controlled + mixed consumed labels | 76 / 78 (0.974359 precision / recall / F1) |
 | Regenerated run-A raw precision / recall / F1 | 0.781818 / 0.767857 / 0.774775 |
 | Occlusion track presence | 4 / 4 |
 | Occlusion prediction persistence | 0 / 4 |
 | Occlusion measured distractor locks | 4 / 4 |
 | True absent-ball labels | 0 |
 
-The original browser export concealed wrong-object tracking in 32 of the 56 visible adjudicated frames. Regenerated observations plus the calibrated ranker reduce the controlled visible errors to 1/56, but the result is same-cohort calibration data and still lacks black-ball and absent-ball coverage.
+The original browser export concealed wrong-object tracking in 32 of the 56 visible adjudicated frames. Regenerated observations plus the calibrated ranker reduce the controlled errors to 2/56, and cross-detector center fusion reduces that to 1/56 by consolidating overlapping color and motion evidence for the same ball. The mixed source remains at 21/22. The combined 76/78 result is consumed same-cohort calibration data and still lacks black-ball and source-diverse absent-ball coverage.
 
-The calibration labels can now be reproduced as a local YOLO detector package with `validation:ball-dataset`, including multiple calibration manifests without admitting holdout clips. The combined controlled-plus-mixed export contains 77 training-eligible positive frames, two tiny partial positives retained for audit, five excluded full occlusions, and one true absent-ball negative across three source IDs, two players, and two indoor setups. Its collection-readiness report still blocks on 20 total negatives from at least two sources, black-ball coverage, and verified hard-negative footage. It is a pipeline fixture, not a sufficient training or validation dataset, and readiness is deliberately separate from accuracy.
+The calibration labels can now be reproduced as a local YOLO detector package with `validation:ball-dataset`, including multiple calibration manifests without admitting holdout clips. The combined controlled-plus-mixed export contains 76 training-eligible positive frames, two tiny partial positives retained for audit, five excluded full occlusions, and one true absent-ball negative across three source IDs, two players, and two indoor setups. Its collection-readiness report still blocks on 20 total negatives from at least two sources, black-ball coverage, and verified hard-negative footage. It is a pipeline fixture, not a sufficient training or validation dataset, and readiness is deliberately separate from accuracy.
 
 An EfficientDet-Lite2 diagnostic increased learned detections and reached tracked F1 0.428571 and raw F1 0.446429, but its maximum decoded-frame offset was 166.667 ms. The 50 ms cadence gate correctly rejects that export, so Lite2 was not adopted and its scores are not valid tuning evidence.
 

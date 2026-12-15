@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { detectMovingBallPixelCandidates, detectMovingBallPixels, detectOrangeBallPixelCandidates, detectOrangeBallPixels } from "../lib/motion/colorBall.ts";
+import { detectMovingBallPixelCandidates, detectMovingBallPixels, detectOrangeBallPixelCandidates, detectOrangeBallPixels,
+  detectRoundBallPixelCandidates } from "../lib/motion/colorBall.ts";
 
 test("finds a compact orange basketball component", () => {
   const width = 40; const height = 30; const pixels = new Uint8ClampedArray(width * height * 4);
@@ -34,6 +35,35 @@ test("rejects elongated orange regions", () => {
   const width = 40; const height = 30; const pixels = new Uint8ClampedArray(width * height * 4);
   for (let x = 5; x < 30; x += 1) { const offset = (15 * width + x) * 4; pixels[offset] = 160; pixels[offset + 1] = 70; pixels[offset + 2] = 30; pixels[offset + 3] = 255; }
   assert.equal(detectOrangeBallPixels(pixels, width, height), null);
+});
+
+test("finds amber under gym lighting and respects a disabled proposal budget", () => {
+  const width = 100, height = 80;
+  const blank = new Uint8ClampedArray(width * height * 4).fill(160);
+  const frame = blank.slice();
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    if (Math.hypot(x - 45, y - 52) < 6) frame.set([195, 160, 55, 255], (y * width + x) * 4);
+  }
+  const candidate = detectOrangeBallPixels(frame, width, height);
+  assert.ok(candidate && Math.abs(candidate.center.x - 0.45) < 0.02);
+  assert.deepEqual(detectMovingBallPixelCandidates(frame, blank, width, height, undefined, null, 0, blank), []);
+  assert.deepEqual(detectRoundBallPixelCandidates(frame, width, height, undefined, null, 0), []);
+});
+
+test("finds a stationary grayscale ball from circular edge evidence", () => {
+  const width = 100; const height = 80; const pixels = new Uint8ClampedArray(width * height * 4).fill(185);
+  for (let y = 34; y <= 46; y += 1) for (let x = 44; x <= 56; x += 1) if (Math.hypot(x - 50, y - 40) <= 5) {
+    const offset = (y * width + x) * 4; pixels[offset] = 55; pixels[offset + 1] = 55; pixels[offset + 2] = 55; pixels[offset + 3] = 255;
+  }
+  const candidates = detectRoundBallPixelCandidates(pixels, width, height, undefined, null, 3);
+  assert.ok(candidates.length > 0);
+  assert.ok(Math.hypot(candidates[0].center.x - 0.5, candidates[0].center.y - 0.5) < 0.04);
+  assert.equal(candidates[0].detectorId, "radial-appearance-v1");
+});
+
+test("does not create circular appearance candidates in a uniform frame", () => {
+  const width = 100; const height = 80; const pixels = new Uint8ClampedArray(width * height * 4).fill(120);
+  assert.deepEqual(detectRoundBallPixelCandidates(pixels, width, height), []);
 });
 
 test("joins orange ball lobes split by a dark one-pixel seam", () => {
@@ -71,6 +101,23 @@ test("three-frame motion keeps the new ball position instead of old-position gho
   const candidates = detectMovingBallPixelCandidates(makeFrame(44), makeFrame(28), width, height, undefined, { x: 28 / width, y: 0.5 }, 5, makeFrame(12));
   assert.equal(candidates.length, 1);
   assert.ok(Math.abs(candidates[0].center.x - 44 / width) < 0.03);
+});
+
+test("longer-baseline motion retains a briefly held dark ball and rejects its old-position ghost", () => {
+  const width = 80; const height = 40;
+  const makeFrame = (centerX: number | null) => {
+    const pixels = new Uint8ClampedArray(width * height * 4).fill(180);
+    if (centerX !== null) for (let y = 16; y <= 24; y += 1) for (let x = centerX - 4; x <= centerX + 4; x += 1) {
+      if (Math.hypot(x - centerX, y - 20) > 4.2) continue;
+      const offset = (y * width + x) * 4; pixels[offset] = 15; pixels[offset + 1] = 15; pixels[offset + 2] = 15; pixels[offset + 3] = 255;
+    }
+    return pixels;
+  };
+  const candidates = detectMovingBallPixelCandidates(makeFrame(58), makeFrame(58), width, height,
+    undefined, { x: 58 / width, y: 0.5 }, 5, makeFrame(18));
+  assert.ok(candidates.length >= 1);
+  assert.ok(Math.abs(candidates[0].center.x - 58 / width) < 0.03);
+  assert.ok(!candidates.some((candidate) => Math.abs(candidate.center.x - 18 / width) < 0.04));
 });
 
 test("does not prefer an oversized round motion blob over a ball-sized component", () => {

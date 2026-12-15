@@ -84,11 +84,11 @@ export type MoveDetectionConfig = {
 export const DEFAULT_MOVE_DETECTION_CONFIG: Readonly<MoveDetectionConfig> = {
   minimumPoseConfidence: 0.35, minimumBallConfidence: 0.25, maximumObservationGapMs: 350,
   minimumScreenLateralTravel: 0.04, maximumTorsoCenterTravelHipWidths: 0.8,
-  minimumKeypointConfidence: 0.35, behindMaximumKneeSpreadHipWidths: 1.72,
+  minimumKeypointConfidence: 0.35, behindMaximumKneeSpreadHipWidths: 1.76,
   minimumBehindBackConfidence: 0.6,
   lateralBetweenLegsMinimumKneeSpreadHipWidths: 1.72,
   lateralBetweenLegsStrongKneeSpreadHipWidths: 1.76,
-  betweenLegsVeryStrongKneeSpreadHipWidths: 1.82,
+  betweenLegsVeryStrongKneeSpreadHipWidths: 1.8,
   betweenLegsDepthBandMinimumKneeSpreadShoulderWidths: 1.78,
   betweenLegsLowCorridorMinimumKneeSpreadShoulderWidths: 1.6,
   minimumLegCorridorBallRatio: 0.1,
@@ -106,7 +106,7 @@ export const DEFAULT_MOVE_DETECTION_CONFIG: Readonly<MoveDetectionConfig> = {
   poseTransferOutsideCorridorBetweenLegsMinimumWristDepthHipWidths: -5.25,
   poseTransferOutsideCorridorBetweenLegsMaximumWristDepthHipWidths: -4,
   poseTransferMaximumTorsoTravelHipWidths: 0.25,
-  poseTransferConfirmationMs: 250, poseTransferCooldownMs: 450,
+  poseTransferConfirmationMs: 250, poseTransferCooldownMs: 300,
   minimumLateralDurationMs: 400,
   lateralWindowMs: 1400, centerlineMarginHipWidths: 0.18, lateralTravelHipWidths: 0.55,
   handProximityHipWidths: 2.2, lateralCrossoverMaximumWristDepthHipWidths: -7,
@@ -299,6 +299,8 @@ export function detectMoveCandidates(observations: MotionObservation[], config: 
       const hipDepth = ((observation.leftHip.z ?? 0) + (observation.rightHip.z ?? 0)) / 2;
       return [(wrist.z! - hipDepth) / stanceWidth(observation)];
     });
+    const hasMetricWorld = window.some((observation) => observation.leftHipWorld && observation.rightHipWorld &&
+      observation.leftShoulderWorld && observation.rightShoulderWorld);
     const crossoverDepthSupported = !wristDepths.length || Math.min(...wristDepths) < config.lateralCrossoverMaximumWristDepthHipWidths;
     const centeredBelowHips = crossing.ball.x > legLeft && crossing.ball.x < legRight &&
       crossing.ball.y > hipBottom + width * config.legRegionHipMargin;
@@ -313,7 +315,9 @@ export function detectMoveCandidates(observations: MotionObservation[], config: 
       legCorridorControlRatio >= config.minimumLegCorridorControlRatio && legCorridorBallRatio >= 0.2;
     const depthBandBetweenLegsSupported = kneeSpreadHipWidths >= config.betweenLegsDepthBandMinimumKneeSpreadShoulderWidths &&
       wristDepths.some((depth) => depth >= config.poseTransferOutsideCorridorBetweenLegsMinimumWristDepthHipWidths &&
-        depth <= config.poseTransferOutsideCorridorBetweenLegsMaximumWristDepthHipWidths);
+        depth <= config.poseTransferOutsideCorridorBetweenLegsMaximumWristDepthHipWidths) &&
+      (!hasMetricWorld || kneeSpreadHipWidths >= config.betweenLegsVeryStrongKneeSpreadHipWidths ||
+        legCorridorBallRatio >= config.minimumLegCorridorBallRatio);
     const lowCorridorBetweenLegsSupported =
       kneeSpreadHipWidths >= config.betweenLegsLowCorridorMinimumKneeSpreadShoulderWidths &&
       legCorridorControlRatio >= config.minimumLegCorridorControlRatio &&
@@ -530,9 +534,47 @@ export function detectMoveCandidates(observations: MotionObservation[], config: 
   return found.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || b.confidence - a.confidence);
 }
 
+/** Use a short sequence of metric landmarks instead of a single projected
+ * knee span, which varies sharply with camera aspect and body rotation. */
+function refineMetricTransfer(candidate: MoveDetection, observations: MotionObservation[], config: MoveDetectionConfig) {
+  const center = eventCenterMs(candidate);
+  const window = observations.filter((o) => Math.abs(o.timeMs - center) <= 500 &&
+    o.poseConfidence >= config.minimumPoseConfidence);
+  const geometry = window.flatMap((o) => {
+    if (!o.leftShoulderWorld || !o.rightShoulderWorld || !o.leftHipWorld || !o.rightHipWorld ||
+        !o.leftWristWorld || !o.rightWristWorld || !o.leftKneeWorld || !o.rightKneeWorld) return [];
+    const width = distance3d(o.leftShoulderWorld, o.rightShoulderWorld);
+    if (width < 0.1 || Math.min(o.leftKneeWorld.visibility ?? 1, o.rightKneeWorld.visibility ?? 1) < config.minimumKeypointConfidence) return [];
+    const hip = ((o.leftHipWorld.z ?? 0) + (o.rightHipWorld.z ?? 0)) / 2;
+    return [{ stance: distance3d(o.leftKneeWorld, o.rightKneeWorld) / width,
+      front: (Math.max(o.leftWristWorld.z ?? 0, o.rightWristWorld.z ?? 0) - hip) / width }];
+  });
+  if (geometry.length < 4) return undefined;
+  const projected = median(window.map((o) => Math.abs(o.leftKnee.x - o.rightKnee.x) / stanceWidth(o)));
+  const stance = median(geometry.map((g) => g.stance));
+  const front = median(geometry.map((g) => g.front));
+  const offsets = window.filter((o) => isMeasuredBall(o) && o.ballConfidence >= config.minimumBallConfidence)
+    .map((o) => (o.ball!.x - centerX(o)) / stanceWidth(o));
+  if (offsets.length < 3 || Math.min(...offsets) > -0.2 || Math.max(...offsets) < 0.2) return null;
+  const low = window.some((o) => isMeasuredBall(o) && o.ball!.y > Math.max(o.leftHip.y, o.rightHip.y));
+  if (!low) return null;
+  if (stance < 1 && projected < 1) return front < 0 ? null : undefined;
+  let move = candidate.move;
+  if (front < -1 && projected < config.betweenLegsRecentExtremeKneeSpreadHipWidths) move = "crossover";
+  else if (projected >= config.lateralBetweenLegsStrongKneeSpreadHipWidths || stance >= config.betweenLegsVeryStrongKneeSpreadHipWidths) move = "between-the-legs";
+  else if (stance < config.lateralBetweenLegsMinimumKneeSpreadHipWidths) move = "behind-the-back";
+  return { ...candidate, move, evidence: [...candidate.evidence,
+    `median metric knee span ${stance.toFixed(2)}, rear wrist depth ${front.toFixed(2)} shoulder widths`] };
+}
+
 export function detectMoves(observations: MotionObservation[], config: MoveDetectionConfig = DEFAULT_MOVE_DETECTION_CONFIG): MoveDetection[] {
+  const refinedTransfers = new Set<MoveDetection>();
   const candidates = detectMoveCandidates(observations, config).flatMap((candidate): MoveDetection[] => {
-    if (candidate.move !== "behind-the-back" && candidate.move !== "between-the-legs") return [candidate];
+    if (!isLateralMove(candidate)) return [candidate];
+    const refined = refineMetricTransfer(candidate, observations, config);
+    if (refined === null) return [];
+    if (refined) { refinedTransfers.add(refined); return [refined]; }
+    if (candidate.move === "crossover") return [candidate];
     const window = observations.filter((observation) => observation.ball && observation.timeMs >= candidate.startMs &&
       observation.timeMs <= candidate.endMs);
     const worldDepths = window.flatMap((observation) => {
@@ -580,7 +622,7 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
       evidence: [...candidate.evidence, "front-of-body metric depth reclassified the transfer as a crossover"] }];
   });
   return resolveMoveDetections(candidates).map((candidate): MoveDetection => {
-    if (candidate.move !== "behind-the-back") return candidate;
+    if (candidate.move !== "behind-the-back" || refinedTransfers.has(candidate)) return candidate;
     const window = observations.filter((observation) => observation.ball && observation.timeMs >= candidate.startMs &&
       observation.timeMs <= candidate.endMs);
     if (!window.length) return candidate;
@@ -601,7 +643,7 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
     candidate.confidence >= config.minimumBehindBackConfidence);
 }
 
-export function summarizeAnalysis(observations: MotionObservation[]): AnalysisSummary {
+export function summarizeAnalysis(observations: MotionObservation[], moves = detectMoves(observations)): AnalysisSummary {
   const count = observations.length;
   const detected = observations.filter((o) => o.ball && (o.ballMeasured ?? (o.ballSource !== "interpolated" && o.ballSource !== "missing"))).length;
   return {
@@ -610,6 +652,6 @@ export function summarizeAnalysis(observations: MotionObservation[]): AnalysisSu
     ballCoverage: count ? observations.filter((o) => o.ball).length / count : 0,
     detectedBallCoverage: count ? detected / count : 0,
     interpolatedBallFrames: observations.filter((o) => o.ballSource === "interpolated").length,
-    moves: detectMoves(observations),
+    moves,
   };
 }

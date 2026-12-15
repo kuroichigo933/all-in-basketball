@@ -11,7 +11,7 @@ front camera preview (native FPS)
             |
 pose landmarks + pose-centred ball-model crop
             |
-generic sports-ball detections + top-K color components + top-K motion components
+grayscale patch model + sports-ball detector + color and motion candidates
             |
 pose/body distractor prior + online candidate fusion + <=500 ms prediction
             |
@@ -32,24 +32,30 @@ At each analyzed frame:
 
 1. MediaPipe Pose Landmarker extracts one player's landmarks.
 2. A square, pose-centred crop retains the full player and low bounce while making a small ball larger for the generic EfficientDet `sports ball` model.
-3. Full-frame pixels produce multiple compact orange candidates and multiple three-frame, color-independent motion candidates.
+3. A small local classifier scans grayscale 12x12 patches in a pose-sized region around the dribbling player. Its scale comes from shoulders, hips and torso measured in pixels. The model was trained on 76 calibration images and is experimental. It sees neither clip IDs nor frame coordinates. Color components include amber, and motion uses both the previous frame and a longer baseline. Circular edge proposals back up weak patch detections.
+   The pose ranker is only a secondary cue when a patch is present. Agreement with independent model, motion and color proposals boosts identity. Both learned models use the `detected` source, with separate detector IDs. Detector scores and move confidences are ranking signals, not calibrated probabilities.
 4. `applyPoseBallPrior` retains wrist-controlled and plausible low-bounce candidates while demoting shorts/body, knee/foot, below-foot, and unrelated-motion distractors. Generic-model candidates keep their model confidence.
-5. `OnlineBallTracker` scores candidate quality and proximity to its velocity prediction, limits acceleration/speed, and predicts for at most about 500 ms during temporary loss. Automatic acquisition or reacquisition requires two spatially coherent frames; user tap-to-lock intentionally bypasses that delay.
-6. Candidate measurements are accepted only when the pose-centred crop confirms reliable player evidence. During temporary pose loss the tracker receives an empty update, allowing bounded prediction without acquiring background motion.
+5. Overlapping evidence from different detector families is fused before association. A learned box, orange component, and motion component often cover different pieces of the same blurred ball; the fused center is size-, identity-, and source-weighted while same-source or spatially separate candidates remain independent.
+6. `OnlineBallTracker` scores candidate quality, limits speed, and predicts for at most about 500 ms during temporary loss. When multiple candidates meet the immediate identity threshold, proximity to the predicted path breaks near-ties (at most 0.05 score adjustment). Automatic acquisition or reacquisition requires two spatially coherent frames; user tap-to-lock intentionally bypasses that delay.
+7. Candidate measurements are accepted only when the pose-centred crop confirms reliable player evidence. During temporary pose loss the tracker receives an empty update, allowing bounded prediction without acquiring background motion.
 
 Every observation records the selected point, its confidence, whether it was measured, the raw measurement point, and its source (`detected`, `color`, `motion`, `interpolated`, or `missing`). Learned detections also record a detector ID. Predicted points never become measured anchors.
 
-`BrowserBallDetector` is the model boundary. The primary pass uses the full-player pose crop. When it returns no learned ball and lower-body landmarks are reliable, the same detector receives one tighter wrist/hip/knee dribble-zone crop; its result is mapped back to full-frame coordinates. This adaptive pass raised learned-candidate frame coverage without adding a second call to already successful frames. `NEXT_PUBLIC_BASKETBALL_MODEL_URL` may select a MediaPipe-compatible one-class TFLite detector and `NEXT_PUBLIC_BASKETBALL_MODEL_LABELS` declares its labels. Initialization falls back to the generic EfficientDet sports-ball model on the same GPU/CPU delegate if the custom artifact fails, without changing the live or upload interfaces. A separate artifact verifier requires a versioned manifest, exact bytes and SHA-256, TFL3 container identifier, license/model-card evidence, exact MediaPipe runtime version, and evaluation/browser-smoke evidence before an artifact can be marked validated.
+`BrowserBallDetector` is the model boundary. The primary pass uses the full-player pose crop. When it returns no learned ball and lower-body landmarks are reliable, the scheduler selects a tighter wrist/hip/knee dribble-zone crop for the next frame; its result is mapped back to full-frame coordinates. This adaptive pass raised learned-candidate frame coverage without adding a second call to already successful frames. `NEXT_PUBLIC_BASKETBALL_MODEL_URL` may select a MediaPipe-compatible one-class TFLite detector and `NEXT_PUBLIC_BASKETBALL_MODEL_LABELS` declares its labels. Initialization falls back to the generic EfficientDet sports-ball model on the same GPU/CPU delegate if the custom artifact fails, without changing the live or upload interfaces. A separate artifact verifier requires a versioned manifest, exact bytes and SHA-256, TFL3 container identifier, license/model-card evidence, exact MediaPipe runtime version, and evaluation/browser-smoke evidence before an artifact can be marked validated.
 
 Move classification uses MediaPipe wrist depth normalized by hip width as an additional front-versus-shallow transfer cue. Depth never creates a move by itself: it gates an otherwise complete measured ball transfer, falls back to the 2D rule when z coordinates are unavailable, and abstains on ambiguous shallow crossover evidence rather than forcing a different class.
 
 ## Timing and event delivery
 
 - Camera preview: device/native stream, normally around 30 FPS.
-- Vision inference: throttled to a 100 ms target interval, approximately 10 FPS.
-- UI/debug overlay: refreshed on analyzed frames.
+- Vision inference: minimum interval 80 ms live, aiming for at least 10 analyzed FPS after rendering overhead. Uploads target 100 ms.
+- The debug canvas follows analyzed frames. Confidence and performance readouts update at most four times a second. A green marker indicates model evidence, amber indicates a tentative color or motion measurement, and dashed amber indicates prediction.
 - Temporal history: four seconds.
 - Live event settling: 400 ms after the detected interval, with interval-based identity and a short emission guard to avoid duplicate counts.
+
+Camera inference and `validate:moves -- --live` both call `LiveSession.update`. The rolling window fills only gaps bounded by measurements already received. The camera export preserves original inputs and the list of actually delivered events including `emittedAtMs`. Whole-clip analysis may use later evidence and emits additional classes. Recent browser exports are required for causal replay because historical exports may already contain gap fills.
+
+For a transfer with reliable world landmarks, a short window checks for measured evidence on both sides and a low dribble, then combines wrist depth and metric knee separation with projected stance. Older exports retain the image-based rules.
 
 Only crossover, between-the-legs, and behind-the-back are emitted as live MVP events. A stance-aware pose-transfer cue uses wrist ownership, the knee corridor, and normalized knee spread as provisional evidence for between-the-legs versus behind-the-back. It is still a heuristic, not a learned move classifier.
 

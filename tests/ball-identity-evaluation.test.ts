@@ -145,7 +145,11 @@ test("parses source-aware multi-manifest ball evaluation without allowing duplic
     observationDirs: ["validation/local/a", "validation/local/b", "validation/local/c"], split: "calibration", allowIncomplete: false,
   });
   assert.throws(() => parseBallEvaluationArgs(["--split", "other"]), /Invalid validation split/);
+  assert.throws(() => parseBallEvaluationArgs(["--split", "holdout", "--diagnostic-labels", "extra.json"]), /require calibration/);
+  assert.equal(parseBallEvaluationArgs(["--diagnostic-labels", "extra.json"]).diagnosticLabels, "extra.json");
   assert.equal(parseBallEvaluationArgs(["--tracker-config", "validation/local/tracker.json"]).trackerConfig, "validation/local/tracker.json");
+  assert.equal(parseBallEvaluationArgs(["--candidate-ranker", "validation/local/ranker.json"]).candidateRanker,
+    "validation/local/ranker.json");
   assert.throws(() => requireUniqueBallEvaluationClipIds([{ id: "same" }, { id: "same" }]), /Duplicate ball-evaluation clip ID/);
 });
 

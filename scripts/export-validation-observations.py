@@ -22,8 +22,15 @@ output_option = option("--output-dir")
 OUTPUT = Path(output_option).resolve() if output_option else DEFAULT_OUTPUT
 if output_option and not OUTPUT.is_relative_to(LOCAL_ROOT):
     raise ValueError("Custom observation output must stay under validation/local/")
+video_root_option = option("--video-root")
+VIDEO_ROOT = Path(video_root_option).resolve() if video_root_option else VIDEOS
+if video_root_option and not VIDEO_ROOT.is_relative_to(LOCAL_ROOT):
+    raise ValueError("Custom video root must stay under validation/local/")
 FORCE = "--force" in sys.argv
-value_indexes = {sys.argv.index("--output-dir") + 1} if "--output-dir" in sys.argv else set()
+value_indexes = set()
+for value_option in ("--output-dir", "--video-root"):
+    if value_option in sys.argv:
+        value_indexes.add(sys.argv.index(value_option) + 1)
 FILTERS = {argument for index, argument in enumerate(sys.argv[1:], start=1)
            if not argument.startswith("--") and index not in value_indexes}
 BASE_URL = os.environ.get("VALIDATION_BASE_URL", "http://127.0.0.1:3000").rstrip("/")
@@ -39,7 +46,7 @@ async def main():
         page.on("requestfailed", lambda request: print(
             f"browser request failed: {request.url} ({request.failure})", flush=True
         ))
-        videos = sorted(VIDEOS.rglob("*.mp4"))
+        videos = sorted(VIDEO_ROOT.rglob("*.mp4"))
         if FILTERS:
             videos = [video for video in videos if video.stem in FILTERS]
         await page.goto(f"{BASE_URL}/validation-runner", wait_until="domcontentloaded", timeout=60_000)

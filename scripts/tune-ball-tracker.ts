@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { validateCalibratedBallCandidateRanker } from "../lib/motion/calibratedBallCandidateRanker.ts";
 import { evaluateBallIdentity, type BallIdentityMetrics } from "../lib/motion/evaluateBall.ts";
 import { DEFAULT_MOVE_DETECTION_CONFIG, detectMoves } from "../lib/motion/detectMoves.ts";
 import { combineEvaluations, evaluateDetections } from "../lib/motion/evaluate.ts";
@@ -132,6 +133,10 @@ if (process.argv[1]?.endsWith("tune-ball-tracker.ts")) {
   const manifestPaths = [manifestPath, ...additionalManifestPaths];
   const output = safeLocalOutput(option("--output", "validation/local/tuned-ball-tracker.json"));
   const evaluationConfigPath = option("--evaluate-config", "");
+  const candidateRankerPath = option("--candidate-ranker", "");
+  const candidateRanker = candidateRankerPath
+    ? validateCalibratedBallCandidateRanker(JSON.parse(readFileSync(resolve(candidateRankerPath), "utf8")))
+    : undefined;
   const associationOnly = process.argv.includes("--tune-association");
   const appearanceOnly = process.argv.includes("--tune-appearance");
   const dynamicsOnly = process.argv.includes("--tune-dynamics");
@@ -174,14 +179,14 @@ if (process.argv[1]?.endsWith("tune-ball-tracker.ts")) {
   });
   const score = (config: Partial<OnlineBallTrackerConfig>) => {
     const reports = datasets.map(({ observations, labels }) =>
-      evaluateBallIdentity(labels, trackBallContinuity(replayBallTracking(observations, config))));
+      evaluateBallIdentity(labels, trackBallContinuity(replayBallTracking(observations, config, candidateRanker))));
     const metrics = micro(reports.map((report) => report.tracked));
     const matched = reports.reduce((sum, report) => sum + report.occlusion.matchedLabels, 0);
     const predicted = reports.reduce((sum, report) => sum + report.occlusion.predictedFrames, 0);
     return { ...metrics, occlusionPredictionRate: matched ? predicted / matched : 0 };
   };
   const scoreMoves = (config: Partial<OnlineBallTrackerConfig>) => combineEvaluations(datasets.map(({ clip, observations, toleranceMs }) => {
-    const replayed = trackBallContinuity(replayBallTracking(observations, config));
+    const replayed = trackBallContinuity(replayBallTracking(observations, config, candidateRanker));
     return evaluateDetections(clip.expected.filter((label) => LIVE_MOVE_NAMES.includes(label.move)),
       detectMoves(replayed, DEFAULT_MOVE_DETECTION_CONFIG).filter((detection) => LIVE_MOVE_NAMES.includes(detection.move)), toleranceMs);
   }));
@@ -203,7 +208,8 @@ if (process.argv[1]?.endsWith("tune-ball-tracker.ts")) {
     mode: evaluationConfig ? "evaluate-config" : rankerOnly ? "ranker-grid-search" : challengerOnly ? "challenger-grid-search"
       : dynamicsOnly ? "dynamics-grid-search" : appearanceOnly ? "appearance-grid-search"
       : associationOnly ? "association-grid-search" : "grid-search",
-    manifests: manifestPaths, observationsDirectories: manifestPaths.length > 1 ? byManifestDirectories : observationsDirectories.map((directory) => directory ?? null),
+    manifests: manifestPaths, candidateRanker: candidateRankerPath ? resolve(candidateRankerPath) : null,
+    observationsDirectories: manifestPaths.length > 1 ? byManifestDirectories : observationsDirectories.map((directory) => directory ?? null),
     candidates: candidateConfigs.length, minimumMoveF1,
     baseline: { ball: baseline, moves: scoreMoves(disabledOverride) },
     selected: best, output: evaluationConfig ? null : output }, null, 2));
