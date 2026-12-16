@@ -1,5 +1,6 @@
 export type LiveRuntimeMetrics = {
   samples: number;
+  timestampedSamples?: number;
   measuredBallSamples: number;
   trackedBallSamples: number;
   maximumGapMs: number;
@@ -21,6 +22,7 @@ export type LiveRuntimeDiagnostics = {
   measuredBallCoverage: number;
   trackedBallCoverage: number;
   modelPasses: { primary: number; focus: number; skipped: number };
+  cameraSamples?: { timestamped: number; videoElement: number };
   gate: "insufficient-duration" | "pass" | "fail";
 };
 
@@ -42,6 +44,9 @@ export function summarizeLiveRuntimeDiagnostics(metrics: LiveRuntimeMetrics, dur
     measuredBallCoverage: metrics.samples ? metrics.measuredBallSamples / metrics.samples : 0,
     trackedBallCoverage: metrics.samples ? metrics.trackedBallSamples / metrics.samples : 0,
     modelPasses: { primary: metrics.primaryPasses, focus: metrics.focusPasses, skipped: metrics.skippedModelPasses },
+    ...(metrics.timestampedSamples === undefined ? {} : {
+      cameraSamples: { timestamped: metrics.timestampedSamples, videoElement: metrics.samples - metrics.timestampedSamples },
+    }),
     gate,
   };
 }

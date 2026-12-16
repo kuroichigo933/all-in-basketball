@@ -1,6 +1,5 @@
 import { OnlineBallTracker, type OnlineBallTrackerConfig } from "./onlineBallTracker.ts";
 import { poseContextFromObservation, rankBallCandidates, type CalibratedBallCandidateRanker } from "./calibratedBallCandidateRanker.ts";
-import { fuseBallMeasurements } from "./ballMeasurementFusion.ts";
 import type { MotionObservation } from "./types.ts";
 
 /** Replays saved pre-association candidates without rerunning browser vision models. */
@@ -14,7 +13,8 @@ export function replayBallTracking(
     if (!Array.isArray(observation.ballCandidates)) throw new Error(`Observation at ${observation.timeMs} ms has no candidate snapshot.`);
     const playerDetected = observation.playerDetected ?? observation.poseConfidence >= 0.35;
     const candidates = rankBallCandidates(observation.ballCandidates, poseContextFromObservation(observation), candidateRanker);
-    const track = tracker.update(observation.timeMs, fuseBallMeasurements(candidates), playerDetected);
+    const track = tracker.updateRanked(observation.timeMs, candidates,
+      playerDetected && !observation.ballLikelyHidden, observation, observation.intermediateBall, observation.floor);
     return {
       ...observation,
       ball: track?.point ?? null,
@@ -22,6 +22,7 @@ export function replayBallTracking(
       ballSource: track?.source ?? "missing",
       ballMeasured: Boolean(track && !track.predicted),
       ballMeasurement: track?.measurementPoint,
+      acquisitionBox: track?.acquisitionBox,
       ballDetectorId: track?.detectorId,
       ballMeasurementSize: track?.apparentSize,
       ballCandidates: candidates,

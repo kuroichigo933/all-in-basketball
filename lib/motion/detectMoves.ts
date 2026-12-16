@@ -1,4 +1,7 @@
 import type { AnalysisSummary, MotionObservation, MoveDetection, Point } from "./types.ts";
+import { APPEARANCE_ID } from "./ballAppearance.ts";
+import { crossingGeometry } from "./intermediateBall.ts";
+import { isPatchDetector } from "./patchDetector.ts";
 
 const clamp = (value: number) => Math.max(0, Math.min(1, value));
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -152,17 +155,75 @@ const interpolatePoint = (a: Point, b: Point, ratio: number): Point => ({
   visibility: Math.min(a.visibility ?? 1, b.visibility ?? 1),
 });
 
+/**
+ * A low wrap can pass behind a knee before it crosses the hip centerline.
+ * Check the release while the player's stance is still open, not the later
+ * forward reach as they collect the bounce. Require two measured sightings
+ * with the releasing hand deeper than the receiving hand.
+ */
+function lowWrapRelease(o: MotionObservation, side: number, config: MoveDetectionConfig) {
+  if (!isMeasuredBall(o) || !o.leftShoulderWorld || !o.rightShoulderWorld || !o.leftKneeWorld ||
+    !o.rightKneeWorld || !o.leftWristWorld || !o.rightWristWorld || !o.leftHipWorld || !o.rightHipWorld) return false;
+  const width = distance3d(o.leftShoulderWorld, o.rightShoulderWorld);
+  const span = Math.abs(o.leftKnee.x - o.rightKnee.x);
+  if (width < 0.1 || span < config.minimumPlausibleKneeSpreadHipWidths * stanceWidth(o) ||
+      distance3d(o.leftKneeWorld, o.rightKneeWorld) < config.betweenLegsLowCorridorMinimumKneeSpreadShoulderWidths * width) return false;
+  const left = (o.leftKnee.x - o.rightKnee.x) * side > 0;
+  const wrist = left ? o.leftWrist : o.rightWrist;
+  const knee = left ? o.leftKnee : o.rightKnee;
+  const hip = left ? o.leftHip : o.rightHip;
+  const releasing = left ? o.leftWristWorld : o.rightWristWorld;
+  const receiving = left ? o.rightWristWorld : o.leftWristWorld;
+  const offset = (o.ball!.x - centerX(o)) * side;
+  return Math.min(wrist.visibility ?? 1, o.leftKnee.visibility ?? 1, o.rightKnee.visibility ?? 1) >= config.minimumKeypointConfidence &&
+    releasing.z !== undefined && receiving.z !== undefined && releasing.z - receiving.z > 0.5 * width &&
+    wrist.y > hip.y && o.ball!.y > knee.y && offset > 0 && offset < span &&
+    Math.abs(o.ball!.x - wrist.x) < 0.25 * span;
+}
+
+function lowWrapTransfer(usable: MotionObservation[], index: number, endIndex: number, side: number,
+  config: MoveDetectionConfig): MoveDetection | undefined {
+  const crossing = usable[index + 1];
+  const release: MotionObservation[] = [];
+  for (let i = index; i >= 0 && crossing.timeMs - usable[i].timeMs <= config.poseTransferRecentStanceWindowMs; i--) {
+    // A measured swing back outside the stance separates an earlier
+    // same-hand bounce from the release that actually crossed the body.
+    const o = usable[i];
+    if (isMeasuredBall(o) && (o.ball!.x - centerX(o)) * side > Math.abs(o.leftKnee.x - o.rightKnee.x) &&
+        o.ball!.y < Math.min(o.leftKnee.y, o.rightKnee.y)) break;
+    if (lowWrapRelease(o, side, config)) release.push(o);
+  }
+  if (release.length < 2) return;
+  // Use the middle release sample (array is newest first). The earliest
+  // sighting may be the previous dribble, the last can already be a catch.
+  const a = release[Math.floor(release.length / 2)];
+  const arrival = usable.slice(index + 1, endIndex + 1).filter((o) =>
+    isMeasuredBall(o) && (centerX(o) - o.ball!.x) * side > 0.25 * stanceWidth(o));
+  const c = arrival.find((o, i) => i > 0 && o.timeMs - a.timeMs >= config.minimumLateralDurationMs);
+  if (!c || c.timeMs - a.timeMs > config.lateralWindowMs ||
+      Math.abs(a.ball!.x - c.ball!.x) < config.minimumScreenLateralTravel ||
+      Math.abs(a.ball!.x - c.ball!.x) <= config.lateralTravelHipWidths * torsoWidth(a) ||
+      Math.abs(centerX(c) - centerX(a)) > config.maximumTorsoCenterTravelHipWidths * torsoWidth(a)) return;
+  const wrap = usable.filter((o) => o.timeMs >= a.timeMs && o.timeMs <= c.timeMs);
+  if (hasLargeObservationGap(wrap, config.maximumObservationGapMs)) return;
+  return { move: "between-the-legs", releaseGeometry: "low-wrap", startMs: a.timeMs, endMs: c.timeMs,
+    confidence: clamp(0.6 + quality(wrap) * 0.35),
+    evidence: ["low wrap behind the releasing knee", "measured ball persisted on the opposite side"] };
+}
+
 function centerlineCrossing(window: MotionObservation[], width: number) {
   const relative = window.map((observation) => (observation.ball!.x - centerX(observation)) / width);
   for (let index = 0; index < window.length - 1; index += 1) {
     if (Math.sign(relative[index]) === Math.sign(relative[index + 1])) continue;
     const denominator = relative[index + 1] - relative[index];
     if (denominator === 0) continue;
-    const ratio = clamp(-relative[index] / denominator);
     const a = window[index]; const b = window[index + 1];
+    const { ratio, y } = crossingGeometry(a, b, relative[index] * width, relative[index + 1] * width);
+    const leftHip = interpolatePoint(a.leftHip, b.leftHip, ratio);
+    const rightHip = interpolatePoint(a.rightHip, b.rightHip, ratio);
     return {
-      ball: interpolatePoint(a.ball!, b.ball!, ratio),
-      leftHip: interpolatePoint(a.leftHip, b.leftHip, ratio), rightHip: interpolatePoint(a.rightHip, b.rightHip, ratio),
+      ball: { x: (leftHip.x + rightHip.x) / 2, y },
+      leftHip, rightHip,
       leftKnee: interpolatePoint(a.leftKnee, b.leftKnee, ratio), rightKnee: interpolatePoint(a.rightKnee, b.rightKnee, ratio),
     };
   }
@@ -204,6 +265,108 @@ export function resolveMoveDetections(detections: MoveDetection[]): MoveDetectio
   return accepted.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || b.confidence - a.confidence);
 }
 
+/** During a turn, shoulder depth can decrease immediately after a bounce.
+ * The hip depth, knee spacing and lean must still agree on the profile. */
+function profileSamples(usable: MotionObservation[], config: MoveDetectionConfig) {
+  return usable.flatMap((o) => {
+    if (!isMeasuredBall(o) || !o.ballMeasured || o.playerDetected === false || !o.leftShoulder || !o.rightShoulder ||
+        !o.leftShoulderWorld || !o.rightShoulderWorld || !o.leftHipWorld || !o.rightHipWorld ||
+        !o.leftWristWorld || !o.rightWristWorld || !o.leftKneeWorld || !o.rightKneeWorld) return [];
+    const width = distance3d(o.leftShoulderWorld, o.rightShoulderWorld);
+    const depth = (o.leftShoulderWorld.z ?? 0) - (o.rightShoulderWorld.z ?? 0);
+    const hipDepth = (o.leftHipWorld.z ?? 0) - (o.rightHipWorld.z ?? 0);
+    if (width < 0.1 || Math.abs(depth) < 0.5 * width || hipDepth * Math.sign(depth) < 0.3 * width ||
+        distance3d(o.leftKneeWorld, o.rightKneeWorld) > width) return [];
+    const hipZ = ((o.leftHipWorld.z ?? 0) + (o.rightHipWorld.z ?? 0)) / 2;
+    const far = depth > 0 ? o.leftWrist : o.rightWrist;
+    const near = depth > 0 ? o.rightWrist : o.leftWrist;
+    const farZ = (depth > 0 ? o.leftWristWorld : o.rightWristWorld).z;
+    const nearZ = (depth > 0 ? o.rightWristWorld : o.leftWristWorld).z;
+    if (farZ === undefined || nearZ === undefined || nearZ > hipZ - 0.2 * width || farZ <= hipZ) return [];
+    const hip = centerX(o);
+    const lean = (o.leftShoulder.x + o.rightShoulder.x) / 2 - hip;
+    const torsoHeight = (o.leftHip.y + o.rightHip.y - o.leftShoulder.y - o.rightShoulder.y) / 2;
+    if (Math.abs(lean) < Math.min(0.02, torsoHeight * 0.08) || torsoHeight < 0.04 || lean * ((o.leftKnee.x + o.rightKnee.x) / 2 - hip) <= 0) return [];
+    const ball = o.ball!;
+    const gap = (w: Point) => Math.hypot((ball.x - w.x) / lean, (ball.y - w.y) / torsoHeight);
+    const nearGap = gap(near), farGap = gap(far);
+    return [{ o, hip, torsoHeight, ball, direction: Math.sign(lean), hand: Math.sign(depth), lean: Math.abs(lean),
+      offset: (ball.x - hip) / lean,
+      sideOn: Math.abs(depth) >= 0.75 * width && Math.abs(lean) >= 0.02,
+      nearRelease: (near.visibility ?? 1) >= config.minimumKeypointConfidence && nearGap < 0.7 &&
+        Math.abs(near.x - ball.x) < Math.abs(far.x - ball.x) && near.y <= ball.y,
+      farCatch: (far.visibility ?? 1) >= config.minimumKeypointConfidence * 0.5 && farZ > hipZ + 0.1 * width &&
+        distance(ball, far) < 0.35 * torsoHeight && distance(ball, near) > distance(ball, far) + 0.12 * torsoHeight,
+      // The far hand is partly occluded in profile. Its projected
+      // position alone is insufficient: verify the subsequent path.
+      release: (far.visibility ?? 1) >= config.minimumKeypointConfidence * 0.5 && farGap < 0.65 && farGap < nearGap,
+      catch: nearGap < 0.65 && (near.visibility ?? 1) >= config.minimumKeypointConfidence &&
+        nearGap < farGap }];
+  });
+}
+
+/** In the near-to-far direction the wrists can overlap in projection
+ * before the ball goes behind the hip. Follow a measured descent and
+ * rise, then require two independent readings at the far wrist. */
+function nearHandReleases(samples: ReturnType<typeof profileSamples>, config: MoveDetectionConfig) {
+  const found: MoveDetection[] = [];
+  for (const bounce of samples) {
+    const t = bounce.o.timeMs;
+    if (!bounce.sideOn || bounce.o.ballSource !== "detected" || bounce.offset > -0.25 ||
+        bounce.ball.y < Math.max(bounce.o.leftKnee.y, bounce.o.rightKnee.y)) continue;
+    const nearby = samples.filter((s) => s.hand === bounce.hand && s.direction === bounce.direction &&
+      Math.abs(s.o.timeMs - t) <= 500 && Math.abs(s.hip - bounce.hip) < bounce.torsoHeight * 0.25);
+    const start = nearby.findLast((s) => s.nearRelease && s.o.timeMs < t && t - s.o.timeMs <= 350 &&
+      bounce.ball.y - s.ball.y > bounce.torsoHeight * 0.65 &&
+      (s.ball.x - bounce.ball.x) * bounce.direction > bounce.torsoHeight * 0.3);
+    if (!start) continue;
+    const catches = nearby.filter((s) => s.farCatch && s.o.timeMs > t &&
+      bounce.ball.y - s.ball.y > bounce.torsoHeight * 0.65);
+    const end = catches.find((s, i) => i > 0 && s.o.timeMs - catches[i - 1].o.timeMs <= 150);
+    if (!end || end.o.timeMs - start.o.timeMs < config.minimumLateralDurationMs ||
+        end.o.timeMs - start.o.timeMs > config.lateralWindowMs) continue;
+    const path = nearby.filter((s) => s.o.timeMs >= start.o.timeMs && s.o.timeMs <= end.o.timeMs);
+    const observed = path.map((s) => s.o);
+    if (hasLargeObservationGap(observed, config.maximumObservationGapMs) ||
+        !path.some((s) => s.o.timeMs > start.o.timeMs && s.o.timeMs < t && s.ball.y > start.ball.y &&
+          s.ball.y < bounce.ball.y && (s.ball.x - start.ball.x) * bounce.direction < 0) ||
+        !path.some((s) => s.o.timeMs > t && s.o.timeMs < end.o.timeMs && s.ball.y < bounce.ball.y && s.offset < -0.15)) continue;
+    addIfDistinct(found, { move: "behind-the-back", releaseGeometry: "profile-bounce", startMs: start.o.timeMs, endMs: end.o.timeMs,
+      confidence: clamp(0.5 + 0.35 * quality(observed)),
+      evidence: ["profile release by the near hand", "measured bounce behind the hip", "two measurements confirmed the far wrist catch"] });
+  }
+  return found;
+}
+
+/** In profile a handoff can return to the same screen side. Require
+ * a measured bounce behind the hip, not just a shift of the player's body. */
+function profileReceptions(usable: MotionObservation[], config: MoveDetectionConfig): MoveDetection[] {
+  const samples = profileSamples(usable, config);
+  const found = nearHandReleases(samples, config);
+  const sideOn = samples.filter((s) => s.sideOn);
+  for (const bounce of sideOn) {
+    const t = bounce.o.timeMs;
+    if (bounce.offset > -0.25 || bounce.ball.y < Math.max(bounce.o.leftKnee.y, bounce.o.rightKnee.y)) continue;
+    const nearby = sideOn.filter((s) => Math.abs(s.o.timeMs - t) <= 400 &&
+      s.direction === bounce.direction && s.hand === bounce.hand && Math.abs(s.hip - bounce.hip) < bounce.lean * 0.4);
+    const start = nearby.findLast((s) => s.release && s.offset > 0.4 && s.o.timeMs < t &&
+      bounce.ball.y - s.ball.y > bounce.torsoHeight * 0.65);
+    const end = nearby.find((s) => s.catch && s.o.timeMs > t && s.offset < 0.5 &&
+      bounce.ball.y - s.ball.y > bounce.torsoHeight * 0.65);
+    if (!start || !end || end.o.timeMs - start.o.timeMs < config.minimumLateralDurationMs) continue;
+    const path = nearby.filter((s) => s.o.timeMs >= start.o.timeMs && s.o.timeMs <= end.o.timeMs);
+    const observed = path.map((s) => s.o);
+    if (!observed.some((o) => o.ballSource === "detected") ||
+        end.o.timeMs - start.o.timeMs > config.lateralWindowMs ||
+        path.filter((s) => s.offset < -0.15).length < 2 ||
+        hasLargeObservationGap(observed, Math.min(200, config.maximumObservationGapMs))) continue;
+    addIfDistinct(found, { move: "behind-the-back", releaseGeometry: "profile-bounce", startMs: start.o.timeMs, endMs: end.o.timeMs,
+      confidence: clamp(0.5 + 0.35 * quality(observed)),
+      evidence: ["profile release by the far hand", "measured bounce behind the hip", "near wrist received the ball"] });
+  }
+  return found;
+}
+
 /** Emits all rule candidates before temporal conflict resolution. Intended for diagnostics and detector tests. */
 export function detectMoveCandidates(observations: MotionObservation[], config: MoveDetectionConfig = DEFAULT_MOVE_DETECTION_CONFIG): MoveDetection[] {
   const usable = observations.filter((o) => o.ball && o.poseConfidence >= config.minimumPoseConfidence && o.ballConfidence >= config.minimumBallConfidence);
@@ -221,23 +384,48 @@ export function detectMoveCandidates(observations: MotionObservation[], config: 
     }
     if (!afterSide || beforeSide === afterSide) continue;
     const halfWindowMs = config.lateralWindowMs / 2;
+    // A ball-sized point near the center can alternate signs as a hand
+    // passes in front. End the search only on an established opposite side.
+    const beyondCenter = (o: MotionObservation, offset: number) => Math.abs(offset) > 0.25 * stanceWidth(o);
     let startIndex = crossingIndex; let startMagnitude = Math.abs(beforeOffset);
     for (let index = crossingIndex; index >= 0 && beforeCrossing.timeMs - usable[index].timeMs <= halfWindowMs; index -= 1) {
       const offset = usable[index].ball!.x - centerX(usable[index]); const side = Math.sign(offset);
-      if (side && side !== beforeSide) break;
+      if (side && side !== beforeSide && beyondCenter(usable[index], offset)) break;
       if (side === beforeSide && isMeasuredBall(usable[index]) && Math.abs(offset) >= startMagnitude) { startIndex = index; startMagnitude = Math.abs(offset); }
     }
     let endIndex = crossingIndex + 1; let endMagnitude = Math.abs(afterOffset);
     for (let index = crossingIndex + 1; index < usable.length && usable[index].timeMs - afterCrossing.timeMs <= halfWindowMs; index += 1) {
       const offset = usable[index].ball!.x - centerX(usable[index]); const side = Math.sign(offset);
-      if (side && side !== afterSide) break;
-      if (side === afterSide && isMeasuredBall(usable[index]) && Math.abs(offset) >= endMagnitude) { endIndex = index; endMagnitude = Math.abs(offset); }
+      if (side && side !== afterSide && beyondCenter(usable[index], offset)) break;
+      if (side !== afterSide || !isMeasuredBall(usable[index])) continue;
+      // A moving shoe can briefly extend a bounce farther than the
+      // subsequent catch. Prefer the confirmed catch when that isolated
+      // motion peak would otherwise cut the transfer short.
+      const peak = usable[endIndex], next = usable[index];
+      const catchAfterBounce = peak.ballSource === "motion" && next.ballSource === "detected" &&
+        peak.timeMs - usable[startIndex].timeMs < config.minimumLateralDurationMs + 100 &&
+        next.timeMs - usable[startIndex].timeMs >= config.minimumLateralDurationMs &&
+        next.timeMs - peak.timeMs <= 300 && Math.abs(offset) >= 0.8 * endMagnitude &&
+        peak.ball!.y > Math.max(peak.leftKnee.y, peak.rightKnee.y) &&
+        next.ball!.y < Math.max(next.leftKnee.y, next.rightKnee.y);
+      if (Math.abs(offset) >= endMagnitude || catchAfterBounce) { endIndex = index; endMagnitude = Math.abs(offset); }
     }
+
+    const wrap = lowWrapTransfer(usable, crossingIndex, endIndex, beforeSide, config);
+    if (wrap) { addIfDistinct(found, wrap); continue; }
     const window = usable.slice(startIndex, endIndex + 1);
     const a = usable[startIndex]; const c = usable[endIndex];
     if (c.timeMs - a.timeMs < config.minimumLateralDurationMs || c.timeMs - a.timeMs > config.lateralWindowMs ||
       hasLargeObservationGap(window, config.maximumObservationGapMs)) continue;
     if (!isMeasuredBall(a) || !isMeasuredBall(c)) continue;
+    // Motion on a player entering the frame is not a release. If the pose
+    // disappears, require a visible hand or independent ball sighting
+    // before joining that motion to a different object after the gap.
+    if (a.ballSource === "motion" && hasLargeObservationGap(window, 200) &&
+        !usable.slice(startIndex, crossingIndex + 1).some(o =>
+          (isMeasuredBall(o) && o.ballSource !== "motion") ||
+          [o.leftWrist, o.rightWrist].some(w => (w.visibility ?? 1) >= config.minimumKeypointConfidence &&
+            w.x >= 0 && w.x <= 1 && w.y >= 0 && w.y <= 1))) continue;
     const width = median(window.map(torsoWidth));
     const ax = (a.ball!.x - centerX(a)) / width;
     const cx = (c.ball!.x - centerX(c)) / width;
@@ -446,7 +634,14 @@ export function detectMoveCandidates(observations: MotionObservation[], config: 
     if (!activeHand) continue;
     if (!previousControlHand) { previousControlHand = activeHand; continue; }
     if (activeHand === previousControlHand) continue;
-    const previousObservation = usable[index - 1]; const previousFrameHand = controllingHands[index - 1];
+    // A handoff behind the torso can hide the ball for one sample. Bridge
+    // only an explicit short occlusion; control on both sides and the
+    // receiving-hand confirmation must still be measured, not predicted.
+    const gap = usable[index - 1];
+    const bridge = gap?.ballLikelyHidden && gap.ballSource === "interpolated" && index >= 2 &&
+      usable[index].timeMs - usable[index - 2].timeMs <= 250;
+    const previousIndex = index - (bridge ? 2 : 1);
+    const previousObservation = usable[previousIndex]; const previousFrameHand = controllingHands[previousIndex];
     previousControlHand = activeHand;
     const observation = usable[index];
     if (!previousObservation || previousFrameHand === null || previousFrameHand === activeHand ||
@@ -531,12 +726,45 @@ export function detectMoveCandidates(observations: MotionObservation[], config: 
     }
   }
 
+  // Profile evidence and the image-plane crossing use different depth
+  // checks. Do not discard either before those checks have run.
+  found.push(...profileReceptions(usable, config));
   return found.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || b.confidence - a.confidence);
+}
+
+/** A side-on turn puts the release closer to the camera than the catch.
+ * Require distinct wrist control before the bounce and a measured rear catch
+ * confirmed by another observation. No time or position is clip-specific. */
+function rearReception(measured: MotionObservation[], candidate: MoveDetection, config: MoveDetectionConfig) {
+  const center = eventCenterMs(candidate);
+  const control = measured.flatMap((o) => {
+    if (o.timeMs < candidate.startMs || o.ballConfidence < config.minimumBallConfidence || !o.ball ||
+        !o.leftShoulderWorld || !o.rightShoulderWorld || !o.leftHipWorld || !o.rightHipWorld ||
+        !o.leftWristWorld || !o.rightWristWorld) return [];
+    const width = distance3d(o.leftShoulderWorld, o.rightShoulderWorld);
+    if (width < 0.1) return [];
+    const left = distance(o.ball, o.leftWrist), right = distance(o.ball, o.rightWrist);
+    const wrist = left < right ? o.leftWrist : o.rightWrist;
+    const world = left < right ? o.leftWristWorld : o.rightWristWorld;
+    const hipZ = ((o.leftHipWorld.z ?? 0) + (o.rightHipWorld.z ?? 0)) / 2;
+    if (Math.min(left, right) >= 0.07 || (wrist.visibility ?? 1) < config.minimumKeypointConfidence) return [];
+    return [{ left: left < right, time: o.timeMs, offset: o.ball.x - centerX(o), margin: Math.abs(left - right),
+      rear: (world.z ?? 0) - hipZ > 0.1 * width }];
+  });
+  return control.some((release) => {
+    if (release.time > center || release.margin <= 0.01) return false;
+    const received = control.filter((p) => p.time >= center && p.rear && p.left !== release.left &&
+      p.margin > 0.04 && p.offset * release.offset < 0);
+    return received.some((p, i) => i > 0 && p.time - received[i - 1].time <= 150);
+  });
 }
 
 /** Use a short sequence of metric landmarks instead of a single projected
  * knee span, which varies sharply with camera aspect and body rotation. */
 function refineMetricTransfer(candidate: MoveDetection, observations: MotionObservation[], config: MoveDetectionConfig) {
+  // A profile bounce has its own measured path. Applying the frontal
+  // crossing test here would reject a return to the same screen side.
+  if (candidate.releaseGeometry === "profile-bounce") return candidate;
   const center = eventCenterMs(candidate);
   const window = observations.filter((o) => Math.abs(o.timeMs - center) <= 500 &&
     o.poseConfidence >= config.minimumPoseConfidence);
@@ -546,24 +774,188 @@ function refineMetricTransfer(candidate: MoveDetection, observations: MotionObse
     const width = distance3d(o.leftShoulderWorld, o.rightShoulderWorld);
     if (width < 0.1 || Math.min(o.leftKneeWorld.visibility ?? 1, o.rightKneeWorld.visibility ?? 1) < config.minimumKeypointConfidence) return [];
     const hip = ((o.leftHipWorld.z ?? 0) + (o.rightHipWorld.z ?? 0)) / 2;
-    return [{ stance: distance3d(o.leftKneeWorld, o.rightKneeWorld) / width,
+    return [{ sample: o, hip, width, stance: distance3d(o.leftKneeWorld, o.rightKneeWorld) / width,
       front: (Math.max(o.leftWristWorld.z ?? 0, o.rightWristWorld.z ?? 0) - hip) / width }];
   });
   if (geometry.length < 4) return undefined;
-  const projected = median(window.map((o) => Math.abs(o.leftKnee.x - o.rightKnee.x) / stanceWidth(o)));
+  const projectedStance = (o: MotionObservation) => Math.abs(o.leftKnee.x - o.rightKnee.x) / stanceWidth(o);
+  const projected = median(window.map(projectedStance));
   const stance = median(geometry.map((g) => g.stance));
   const front = median(geometry.map((g) => g.front));
-  const offsets = window.filter((o) => isMeasuredBall(o) && o.ballConfidence >= config.minimumBallConfidence)
-    .map((o) => (o.ball!.x - centerX(o)) / stanceWidth(o));
+  // Don't borrow the far side of the next dribble to substantiate a one-frame
+  // identity jump. Allow the receiving hand up to 200 ms to collect the ball.
+  const offset = (o: MotionObservation) => (o.ball!.x - centerX(o)) / stanceWidth(o);
+  const measured = window.filter((o) => o.timeMs <= candidate.endMs + 200 && isMeasuredBall(o));
+  const offsets = measured.filter((o) => o.timeMs >= candidate.startMs &&
+    o.ballConfidence >= config.minimumBallConfidence).map(offset);
   if (offsets.length < 3 || Math.min(...offsets) > -0.2 || Math.max(...offsets) < 0.2) return null;
-  const low = window.some((o) => isMeasuredBall(o) && o.ball!.y > Math.max(o.leftHip.y, o.rightHip.y));
+  // In profile a shoe can win the image classifier while both hands
+  // stay on the other side. A group of distant patches by itself is
+  // not a release or a reception, even when it persists across frames.
+  if (Math.max(...offsets) - Math.min(...offsets) > 4) {
+    for (const side of [-1, 1]) {
+      const points = measured.filter(o => o.timeMs >= candidate.startMs &&
+        o.ballConfidence >= config.minimumBallConfidence && offset(o) * side >= 0.2);
+      if (points.length && points.every(o => isPatchDetector(o.ballDetectorId) && Math.abs(offset(o)) > 2 &&
+          [o.leftWrist, o.rightWrist].every(w => (w.x - centerX(o)) * side < 0))) return null;
+    }
+  }
+  // In a densely sampled handoff, one patch on a wrist followed by
+  // motion on that side is not a second transfer. Require repeat
+  // sightings on each side only when the detector had enough chances.
+  if (offsets.length >= 10 && candidate.endMs - candidate.startMs >= 600) {
+    const sightings = measured.filter((o) => o.timeMs >= candidate.startMs &&
+      o.ballConfidence >= config.minimumBallConfidence &&
+      (o.ballSource === "detected" || o.ballSource === "color")).map(offset);
+    if (sightings.length >= 8 && (sightings.filter((x) => x < -0.2).length < 2 ||
+        sightings.filter((x) => x > 0.2).length < 2)) return null;
+  }
+  const first = measured.find((o) => o.timeMs >= candidate.startMs)!;
+  // Motion or a still patch on a walking player's shoe can cross the
+  // centerline. Require a nearby wrist or independent release evidence.
+  const weakRelease = (o: MotionObservation) => o.ballSource === "motion" ||
+    (o.ballDetectorId === "ball-patch-v1" && o.floor && o.ball!.y >= o.floor.y);
+  if (weakRelease(first) && first.ball!.y > Math.max(first.leftHip.y, first.rightHip.y)) {
+    const sameSide = measured.filter(o => Math.abs(o.timeMs - first.timeMs) <= config.poseTransferConfirmationMs &&
+      offset(first) * offset(o) > 0);
+    if (sameSide.every(o => weakRelease(o) &&
+        [o.leftWrist, o.rightWrist].every(w => distance(w, o.ball!) > stanceWidth(o)))) return null;
+  }
+  // A clip can start during a catch: the only visible wrist and the ball
+  // move together across center, with no evidence of a releasing hand.
+  if (!observations.some((o) => o.timeMs < first.timeMs - config.poseTransferConfirmationMs && isMeasuredBall(o))) {
+    const start = measured.filter((o) => o.timeMs >= first.timeMs &&
+      o.timeMs <= first.timeMs + config.poseTransferConfirmationMs);
+    const releaseLeft = (first.leftKnee.x - first.rightKnee.x) * offset(first) > 0;
+    const hasRelease = start.some((o) => {
+      const hand = releaseLeft ? o.leftWrist : o.rightWrist;
+      const other = releaseLeft ? o.rightWrist : o.leftWrist;
+      return (hand.visibility ?? 1) >= config.minimumKeypointConfidence &&
+        offset(first) * offset(o) > 0 && distance(o.ball!, hand) < distance(o.ball!, other);
+    });
+    if (!hasRelease) return null;
+  }
+  // A matching sleeve or knee can persist for several frames. When enough
+  // independent measurements exist, a reference alone cannot prove a switch.
+  if (offsets.length >= 5 && measured.some((o) => o.ballDetectorId === APPEARANCE_ID)) {
+    const independent = measured.filter((o) => o.timeMs >= candidate.startMs - 150 &&
+      o.ballDetectorId !== APPEARANCE_ID).map(offset);
+    if (independent.length >= 4 && (Math.min(...independent) > -0.1 || Math.max(...independent) < 0.1)) return null;
+  }
+  if (candidate.releaseGeometry === "low-wrap") return candidate;
+  // A slow two-handed carry can graze the estimated hip line. Require
+  // clear downward travel in the central part of a long transfer, not a
+  // later bounce after the player has already changed sides.
+  const slow = candidate.endMs - candidate.startMs >= 1000;
+  const low = (slow ? measured : window).some((o, index) => {
+    if (!isMeasuredBall(o)) return false;
+    const hip = Math.max(o.leftHip.y, o.rightHip.y);
+    if (!slow) return o.ball!.y > hip;
+    const thigh = Math.max(0, (o.leftKnee.y + o.rightKnee.y) / 2 - hip);
+    const depth = o.ball!.y - 0.2 * thigh;
+    // Lowering a held ball between the legs is not a finished dribble.
+    return depth > hip && measured.slice(0, index).some((a) => a.ball!.y < depth) &&
+      measured.slice(index + 1).some((b) => b.ball!.y < depth);
+  });
   if (!low) return null;
-  if (stance < 1 && projected < 1) return front < 0 ? null : undefined;
+  if (stance < 1 && projected < 1) {
+    // In profile the hips can pass a stationary ball as the player walks by.
+    // Require both descent and recovery before falling back to wrist depth.
+    const height = measured.map((o) => o.ball!.y);
+    const bounce = height.some((y, i) => y - Math.min(...height.slice(0, i)) >= 0.05 &&
+      y - Math.min(...height.slice(i + 1)) >= 0.05);
+    if (front < 0 || !bounce) return null;
+    if (candidate.move === "behind-the-back" && rearReception(measured, candidate, config)) {
+      return { ...candidate, evidence: [...candidate.evidence, "profile bounce with confirmed rear wrist reception"] };
+    }
+    return undefined;
+  }
+  // Perspective can widen the projected stance during a rear handoff. If the
+  // metric knees are narrow, look for an actual low reach toward the middle.
+  const narrow = stance < config.lateralBetweenLegsMinimumKneeSpreadHipWidths;
+  const lowReach = window.filter((o) => [o.leftWrist, o.rightWrist].some((p) =>
+    (p.visibility ?? 1) >= config.minimumKeypointConfidence && p.y >= Math.min(o.leftHip.y, o.rightHip.y) &&
+    Math.abs(p.x - centerX(o)) < 0.45 * stanceWidth(o))).length / window.length;
+  const open = projected >= config.lateralBetweenLegsStrongKneeSpreadHipWidths &&
+    (!narrow || lowReach >= config.minimumLegCorridorControlRatio);
+  // A brief change in stance at release can get diluted by setup
+  // frames. Require both metric width and a low reach to use the
+  // narrower time interval between the two hands.
+  const spreadDuringTransfer = !open && stance >= config.lateralBetweenLegsStrongKneeSpreadHipWidths &&
+    lowReach >= config.minimumLegCorridorControlRatio &&
+    median(window.filter((o) => o.timeMs >= candidate.startMs && o.timeMs <= candidate.endMs)
+      .map(projectedStance)) >= config.lateralBetweenLegsStrongKneeSpreadHipWidths;
   let move = candidate.move;
-  if (front < -1 && projected < config.betweenLegsRecentExtremeKneeSpreadHipWidths) move = "crossover";
-  else if (projected >= config.lateralBetweenLegsStrongKneeSpreadHipWidths || stance >= config.betweenLegsVeryStrongKneeSpreadHipWidths) move = "between-the-legs";
-  else if (stance < config.lateralBetweenLegsMinimumKneeSpreadHipWidths) move = "behind-the-back";
+  // A sparse handoff uses an estimated start. A measured release just
+  // before it may show the full width of a front crossover. Only extend
+  // the span on the starting side, never establish a crossing this way.
+  const release = measured.filter((o) => o.timeMs < candidate.startMs).at(-1);
+  const span = release && release.ballConfidence >= config.minimumBallConfidence &&
+    candidate.startMs - release.timeMs <= 100 && offset(release) * offsets[0] > 0
+    ? [offset(release), ...offsets] : offsets;
+  // A low reach through spread knees can span more than two shoulder
+  // widths without swinging outside the legs. Require clear extra travel
+  // relative to the stance before overriding a through-the-legs handoff.
+  const requiredReach = candidate.move === "between-the-legs"
+    ? Math.max(2.3, 1.5 * Math.max(projected, stance)) : 2.3;
+  const frontReach = front < -0.85 && lowReach >= 0.6 &&
+    projected < config.lateralBetweenLegsStrongKneeSpreadHipWidths &&
+    Math.max(...span) - Math.min(...span) > requiredReach;
+  // At low cadence the setup can dominate the median. For an unusually
+  // wide pass, check both wrists at the actual crossing, not just release.
+  const crossing = geometry.filter(({ sample: o }) => o.timeMs >= candidate.startMs && o.timeMs <= candidate.endMs &&
+    Math.abs(o.timeMs - center) <= 150 && o.ballMeasured && isMeasuredBall(o) && o.ballConfidence >= config.minimumBallConfidence &&
+    (o.leftWristWorld?.visibility ?? 0) >= config.minimumKeypointConfidence &&
+    (o.rightWristWorld?.visibility ?? 0) >= config.minimumKeypointConfidence && Math.abs(offset(o)) <= 1);
+  const wideFront = Math.min(...span) < -1.4 && Math.max(...span) > 1.4 &&
+    crossing.filter(({ front: depth }) => depth < -1).length >= 2;
+  // At reduced cadence the receiving hand can dominate the median. Look
+  // for consecutive opposite-side measurements under both lowered hands.
+  const lowCrossing = crossing.some(({ sample: b, front: depth }, i) => {
+    if (!i) return false;
+    const { sample: a, front: prior } = crossing[i - 1];
+    return b.timeMs - a.timeMs <= 150 && offset(a) * offset(b) < 0 && Math.max(depth, prior) >= -1 &&
+      [a, b].every(o => Math.abs(offset(o)) <= 0.5 &&
+        [o.leftWrist, o.rightWrist].every(w => w.y >= Math.min(o.leftHip.y, o.rightHip.y) && w.y < o.ball!.y));
+  });
+  const lowPass = stance >= config.lateralBetweenLegsStrongKneeSpreadHipWidths && lowCrossing &&
+    projected >= config.lateralBetweenLegsMinimumKneeSpreadHipWidths;
+  if (lowPass && !wideFront) move = "between-the-legs";
+  else if ((front < -1 || frontReach || wideFront) && projected < config.betweenLegsRecentExtremeKneeSpreadHipWidths) move = "crossover";
+  else if (open || spreadDuringTransfer || stance >= config.betweenLegsVeryStrongKneeSpreadHipWidths) move = "between-the-legs";
+  else if (narrow) move = "behind-the-back";
+  // Knee spacing alone can shrink under foreshortening. A through-leg
+  // release keeps the same visible wrist low and in front at midline.
+  // A rear wrap normally leaves that wrist outside or hidden.
+  const centralReach = (move === "behind-the-back" ||
+    (move === "crossover" && candidate.move === "between-the-legs" && lowCrossing && !wideFront && front >= -1 &&
+      crossing.some(({ sample }) => projectedStance(sample) >= config.lateralBetweenLegsStrongKneeSpreadHipWidths))) &&
+    projected >= 0.9 * config.lateralBetweenLegsStrongKneeSpreadHipWidths &&
+    stance >= 0.9 * config.lateralBetweenLegsStrongKneeSpreadHipWidths &&
+    (["left", "right"] as const).some(side => {
+      const reach = geometry.filter(({ sample: o, hip, width }) => {
+        if (Math.abs(o.timeMs - center) > 250 || o.timeMs < candidate.startMs || o.timeMs > candidate.endMs) return false;
+        const wrist = o[`${side}Wrist`], world = o[`${side}WristWorld`];
+        if (!world || (wrist.visibility ?? 0) < 0.6 || (world.visibility ?? 0) < 0.6) return false;
+        return wrist.y >= Math.min(o.leftHip.y, o.rightHip.y) && Math.abs(wrist.x - centerX(o)) <= stanceWidth(o) * 0.5 &&
+          (world.z ?? 0) - hip < -0.7 * width;
+      });
+      return reach.some(({ sample: a }, i) => i > 0 && a.timeMs - reach[i - 1].sample.timeMs <= 150 &&
+        [a, reach[i - 1].sample].some(o => o.ballMeasured && isMeasuredBall(o) && o.ballConfidence >= config.minimumBallConfidence));
+    });
+  if (centralReach) move = "between-the-legs";
+  // A through-the-legs bounce can initially look like a crossover while
+  // the receiving hand is still empty. Don't promote a rear-path estimate
+  // on wrist depth alone if the far-side ball is still below both knees.
+  if (move === "crossover" && candidate.move === "behind-the-back" &&
+      !measured.some((o) => o.timeMs >= center && o.ballConfidence >= config.minimumBallConfidence &&
+        offset(o) * offsets[0] < 0 && o.ball!.y <= Math.max(o.leftKnee.y, o.rightKnee.y))) return null;
   return { ...candidate, move, evidence: [...candidate.evidence,
+    ...(wideFront && move === "crossover" ? ["wide pass with both wrists forward at the measured crossing"] : []),
+    ...(lowPass && move === "between-the-legs" ? ["low measured crossing under both hands in a spread stance"] : []),
+    ...(centralReach ? ["sustained low forward wrist reach at the center of a spread stance"] : []),
+    ...(spreadDuringTransfer && move === "between-the-legs"
+      ? ["low hand reach and wide knee spacing during the measured handoff"] : []),
     `median metric knee span ${stance.toFixed(2)}, rear wrist depth ${front.toFixed(2)} shoulder widths`] };
 }
 
@@ -621,7 +1013,14 @@ export function detectMoves(observations: MotionObservation[], config: MoveDetec
     return [{ ...candidate, move: "crossover",
       evidence: [...candidate.evidence, "front-of-body metric depth reclassified the transfer as a crossover"] }];
   });
-  return resolveMoveDetections(candidates).map((candidate): MoveDetection => {
+  // A conventional crossing can end at the bounce, before the far
+  // wrist reappears. Do not count the later confirmation as a second pass.
+  const distinct = candidates.filter((m) => m.releaseGeometry !== "profile-bounce" ||
+    !candidates.some((other) => other.move === m.move && other.releaseGeometry !== "profile-bounce" &&
+      other.confidence >= config.minimumBehindBackConfidence &&
+      Math.min(m.endMs, other.endMs) - Math.max(m.startMs, other.startMs) >=
+        Math.min(m.endMs - m.startMs, other.endMs - other.startMs) / 3));
+  return resolveMoveDetections(distinct).map((candidate): MoveDetection => {
     if (candidate.move !== "behind-the-back" || refinedTransfers.has(candidate)) return candidate;
     const window = observations.filter((observation) => observation.ball && observation.timeMs >= candidate.startMs &&
       observation.timeMs <= candidate.endMs);

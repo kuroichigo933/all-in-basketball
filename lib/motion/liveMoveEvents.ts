@@ -3,9 +3,11 @@ import type { MoveDetection, MoveName } from "./types.ts";
 export const LIVE_MOVE_NAMES: readonly MoveName[] = ["crossover", "between-the-legs", "behind-the-back"];
 
 const LIVE_MOVE_SET = new Set<MoveName>(LIVE_MOVE_NAMES);
-const EVENT_SETTLE_MS = 400;
+const EVENT_SETTLE_MS = 200;
 const EVENT_MAX_AGE_MS = 1_000;
-const EVENT_IDENTITY_GAP_MS = 200;
+// Overlapping wrist and trajectory rules can center a handoff almost one
+// minimum 400 ms transfer apart. Keep back-to-back 400 ms moves distinct.
+const EVENT_IDENTITY_GAP_MS = 390;
 const MIN_EMISSION_GAP_MS = 250;
 
 export type LiveMoveCursor = {

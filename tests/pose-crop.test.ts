@@ -27,6 +27,18 @@ test("does not crop without a reliable player pose", () => {
   assert.equal(selectPoseBallCrop(pose.slice(0, 5), 1280, 720), null);
 });
 
+test("rejects collapsed or inverted landmarks even with high visibility", () => {
+  for (const scale of [-1, 0, 0.05]) {
+    const phantom = pose.map((p) => ({ ...p, y: 0.6 + scale * (p.y - 0.5) }));
+    assert.equal(selectPoseBallCrop(phantom, 720, 1280), null);
+  }
+  assert.ok(selectPoseBallCrop(pose.slice(0, 24), 720, 1280));
+  const crouched = pose.map((p) => ({ ...p, y: 0.4 + p.y * 0.2 }));
+  assert.ok(selectPoseBallCrop(crouched, 720, 1280));
+  const tiltedLine = pose.map((p) => ({ ...p, x: p.y, y: 0.4 + p.y * 0.15 }));
+  assert.equal(selectPoseBallCrop(tiltedLine, 720, 1280), null);
+});
+
 test("selects a tighter dribble-zone fallback crop", () => {
   const portraitPose = Array.from({ length: 33 }, (): Point => ({ x: 0.5, y: 0.5, visibility: 0 }));
   for (const [index, x, y] of [[15, 0.38, 0.46], [16, 0.62, 0.48], [23, 0.43, 0.56], [24, 0.57, 0.56],

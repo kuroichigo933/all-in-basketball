@@ -1,5 +1,7 @@
+import { isPatchDetector } from "./patchDetector.ts";
 import artifact from "./models/calibrated-ball-candidate-ranker-v1.json" with { type: "json" };
 import type { BallMeasurement } from "./onlineBallTracker.ts";
+import { APPEARANCE_ID } from "./ballAppearance.ts";
 import type { MotionObservation, Point } from "./types.ts";
 
 export const BALL_CANDIDATE_FEATURES = [
@@ -66,8 +68,16 @@ export function scoreBallCandidateIdentity(measurement: BallMeasurement, pose: B
 
 export function rankBallCandidates<T extends BallMeasurement>(measurements: T[], pose: BallCandidatePoseContext,
   model: CalibratedBallCandidateRanker = CALIBRATED_BALL_CANDIDATE_RANKER) {
-  const hasPatches = measurements.some((candidate) => candidate.detectorId === "ball-patch-v1");
+  const hasPatches = measurements.some((candidate) => isPatchDetector(candidate.detectorId));
+  const movingPatches = measurements.filter((p) => isPatchDetector(p.detectorId) && p.confidence >= 0.99 &&
+    measurements.some((m) => m.source === "motion" && !m.detectorId && m.confidence >= 0.12 &&
+      distance(m.point, p.point) < 0.035));
   return measurements.map((item) => {
+    if (item.detectorId === APPEARANCE_ID) {
+      // The session reference is selective: confidence is the excess
+      // matching pixel fraction over the local background, not a class logit.
+      return { ...item, identityConfidence: Math.min(0.99, 0.8 + item.confidence * 0.65) };
+    }
     const prior = scoreBallCandidateIdentity(item, pose, model);
     if (!hasPatches) {
       // A full-size learned box should not lose to a tiny body fragment
@@ -79,23 +89,38 @@ export function rankBallCandidates<T extends BallMeasurement>(measurements: T[],
     }
     // The pose ranker has never seen patch logits. Compare their independent
     // evidence instead of treating the two as equivalent detector scores.
-    const patch = item.detectorId === "ball-patch-v1";
+    const patch = isPatchDetector(item.detectorId);
+    // A near-threshold object box can lock onto shorts while a strong patch
+    // follows the bouncing ball. Keep the box as a fallback, but don't grant
+    // it a semantic override against separate, moving patch evidence.
+    if (!patch && item.source === "detected" && item.confidence < 0.15 && movingPatches.length &&
+        movingPatches.every((p) => distance(item.point, p.point) > 0.055)) {
+      return { ...item, identityConfidence: Math.min(0.45, prior) };
+    }
     const size = item.apparentSize ?? 0;
     const near = measurements.filter((other) => other !== item &&
       distance(other.point, item.point) < Math.max(other.apparentSize ?? 0, size) * 0.54);
     const corroborated = near.some((other) => other.source === "detected" &&
-      other.detectorId !== "ball-patch-v1" && (other.apparentSize ?? 0) > 0.032);
+      !isPatchDetector(other.detectorId) && (other.apparentSize ?? 0) > 0.032);
     const color = near.some((other) => other.source === "color" && other.confidence > 0.18 &&
       (other.apparentSize ?? 0) > 0.026);
     const motion = near.some((other) => other.source === "motion" && (other.apparentSize ?? 0) > 0.02);
     const wrist = Math.min(distance(item.point, pose.leftWrist), distance(item.point, pose.rightWrist));
+    // Only use a moving color component as catch evidence away from
+    // the torso. The hand itself can otherwise be the apparent ball.
+    const atWrist = item.source === "color" && !item.detectorId && item.confidence >= 0.4 && size >= 0.032 &&
+      size <= 0.075 && [pose.leftWrist, pose.rightWrist].some((hand) =>
+        (hand.visibility ?? 1) >= 0.35 && distance(item.point, hand) < size * 0.5) &&
+      Math.abs(item.point.x - (pose.leftHip.x + pose.rightHip.x) / 2) > Math.abs(pose.leftHip.x - pose.rightHip.x) &&
+      near.some((m) => m.source === "motion" && !m.detectorId && m.confidence >= 0.35 &&
+        distance(m.point, item.point) < size * 0.35);
     const proximity = Math.max(0, 1 - wrist / 0.17);
     // The object model supplies semantic evidence the grayscale patch
     // classifier lacks. Tiny boxes still need support from other cues.
     const base = patch ? 0.52 : item.source === "detected" && size > 0.032 ? 0.9
       : item.source === "color" && size > 0.033 ? 0.23 : 0.15;
     const evidence = base + item.confidence * 0.39 + proximity * 0.13 + (patch ? 0 : prior * 0.22) +
-      Number(corroborated) * 0.26 + Number(color) * 0.16 + Number(motion) * 0.12;
+      Number(corroborated) * 0.26 + Number(color) * 0.16 + Number(motion) * 0.12 + Number(atWrist) * 0.12;
     const identityConfidence = 1 / (1 + Math.exp((0.83 - evidence) * 7));
     return { ...item, identityConfidence };
   });

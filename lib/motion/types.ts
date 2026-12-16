@@ -40,6 +40,14 @@ export type MotionObservation = {
   ballSource?: "detected" | "color" | "motion" | "interpolated" | "missing";
   /** True for a measurement accepted on this frame, false for tracker prediction or absence. */
   ballMeasured?: boolean;
+  /** Initial object box, available only on the frame confirming acquisition. */
+  acquisitionBox?: { timeMs: number; point: Point; confidence: number; size: number; detectorId: string };
+  /** Independent ball-only reading between this pose and the preceding pose. */
+  intermediateBall?: { timeMs: number; point: Point; confidence: number };
+  /** Recent distinctive reference vanished; keep proposals for replay, but coast this frame. */
+  ballLikelyHidden?: boolean;
+  /** Visible foot contact line and video width/height, for coasting and motion association. */
+  floor?: { y: number; aspect: number };
   /** Accepted detector candidate before temporal smoothing; absent on predicted frames. */
   ballMeasurement?: Point;
   /** Model identifier when the accepted measurement came from a learned detector. */
@@ -57,6 +65,8 @@ export type MoveDetection = {
   startMs: number;
   endMs: number;
   confidence: number;
+  /** Release geometry already measured before the receiving wrist reached forward. */
+  releaseGeometry?: "low-wrap" | "profile-bounce";
   evidence: string[];
 };
 

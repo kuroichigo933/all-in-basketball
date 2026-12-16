@@ -17,7 +17,7 @@ export function metricsFromCounts(counts: EvaluationCounts): EvaluationMetrics {
   return { ...counts, precision, recall, f1, meets95Percent: precision >= 0.95 && recall >= 0.95 };
 }
 
-function overlaps(expected: ExpectedMove, actual: MoveDetection, toleranceMs: number) {
+function overlaps(expected: ExpectedMove, actual: ExpectedMove, toleranceMs: number) {
   return actual.startMs <= expected.endMs + toleranceMs && actual.endMs >= expected.startMs - toleranceMs;
 }
 
@@ -32,7 +32,7 @@ const betterMatchState = (candidate: MatchState, current: MatchState) => candida
  * event-center error. Dynamic programming prevents a broad rapid-move
  * detection from greedily consuming the only valid match for its neighbor.
  */
-export function matchDetections(expected: ExpectedMove[], actual: MoveDetection[], toleranceMs = 300) {
+export function matchDetections(expected: ExpectedMove[], actual: ExpectedMove[], toleranceMs = 300) {
   const pairs: DetectionMatch[] = [];
   const moves = new Set<MoveName>([...expected.map((event) => event.move), ...actual.map((event) => event.move)]);
   for (const move of Array.from(moves)) {
@@ -98,7 +98,7 @@ export function evaluateMoveConfusion(expected: ExpectedMove[], actual: MoveDete
 }
 
 /** Returns timestamp-level class-agnostic matches for substitution diagnostics. */
-export function matchMoveConfusions(expected: ExpectedMove[], actual: MoveDetection[], toleranceMs = 300) {
+export function matchMoveConfusions(expected: ExpectedMove[], actual: ExpectedMove[], toleranceMs = 300) {
   // Reserve the maximum set of correct same-class matches first. Otherwise a
   // simultaneous lower-priority rule can steal a label from a correct rule and
   // make diagnostics report a substitution that did not affect class metrics.

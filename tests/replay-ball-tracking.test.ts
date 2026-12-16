@@ -20,6 +20,38 @@ test("replays pre-association candidates through a configured tracker", () => {
   assert.equal(replayed[2].ballSource, "detected"); assert.ok(replayed[2].ball!.x > 0.7);
 });
 
+test("occlusion retains proposals for audit without counting a new measurement", () => {
+  const ball = { point: { x: 0.3, y: 0.5 }, confidence: 0.8, source: "detected" as const, apparentSize: 0.055 };
+  const replayed = replayBallTracking([
+    observation(0, [ball]), observation(100, [ball]),
+    { ...observation(200, [{ ...ball, point: { x: 0.45, y: 0.7 } }]), ballLikelyHidden: true },
+    observation(300, [ball]),
+  ]);
+  assert.equal(replayed[2].ballSource, "interpolated");
+  assert.equal(replayed[2].ballMeasured, false);
+  assert.equal(replayed[2].ballCandidates?.length, 1);
+  assert.equal(replayed[2].ballMeasurement, undefined);
+  assert.equal(replayed[3].ballMeasured, true);
+});
+
+test("a single unsupported hip patch after a low bounce is a coast, not a measured catch", () => {
+  const low = { point: { x: 0.49, y: 0.88 }, confidence: 0.9, source: "detected" as const, apparentSize: 0.06 };
+  const patch = { ...low, point: { x: 0.51, y: 0.6 }, detectorId: "ball-patch-v1" };
+  const series = (id: string, time = 200) => replayBallTracking([
+    observation(0, [low]), observation(100, [low]),
+    { ...observation(time, [{ ...patch, detectorId: id }]),
+      leftShoulder: { x: 0.4, y: 0.35 }, rightShoulder: { x: 0.6, y: 0.35 } },
+    observation(time + 100, [low]),
+  ]);
+  const result = series("ball-patch-v1");
+  assert.equal(result[2].ballSource, "interpolated");
+  assert.equal(result[2].ballMeasured, false);
+  assert.equal(result[2].ballCandidates?.length, 1);
+  assert.equal(result[3].ballMeasured, true);
+  assert.equal(series("sports-ball")[2].ballMeasured, true);
+  assert.equal(series("ball-patch-v1", 260)[2].ballMeasured, true);
+});
+
 test("refuses replay when candidate snapshots are missing", () => {
   assert.throws(() => replayBallTracking([{ ...observation(0, []), ballCandidates: undefined }]), /no candidate snapshot/);
 });

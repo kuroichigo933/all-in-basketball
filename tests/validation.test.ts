@@ -7,6 +7,23 @@ import { resolveValidationObservationsDirectory, validationObservationPath } fro
 import { resolve } from "node:path";
 import { assessHoldoutSourceIsolation, evaluateGates, filterBoundaryExcludedEvents, parseMoveSelection, selectSplit, validateAnalysisExport, validateManifest } from "../lib/motion/validation.ts";
 
+test("rejects contradictory occlusion flags and invalid marker-only samples", () => {
+  const valid = { schemaVersion: 2, sampleIntervalMs: 80, observations: [
+    { timeMs: 0, poseConfidence: 1, ballConfidence: 0.7, ballMeasured: false, ballLikelyHidden: true },
+  ], labels: [], previewSamples: [{ timeMs: 42, ball: null }, { timeMs: 122, ball: { x: 0.5, y: 0.64 } }] };
+  assert.doesNotThrow(() => validateAnalysisExport(valid));
+  const withFloor = (y: number, aspect: number) => validateAnalysisExport({ ...valid,
+    observations: [{ ...valid.observations[0], floor: { y, aspect } }] });
+  assert.doesNotThrow(() => withFloor(0.82, 9 / 16));
+  assert.throws(() => withFloor(1.2, 9 / 16), /floor/);
+  assert.throws(() => withFloor(0.9, 0), /floor/);
+  assert.throws(() => validateAnalysisExport({ ...valid,
+    observations: [{ ...valid.observations[0], ballMeasured: true }] }), /occlusion/);
+  assert.throws(() => validateAnalysisExport({ ...valid, previewSamples: [...valid.previewSamples].reverse() }), /refresh/);
+  assert.throws(() => validateAnalysisExport({ ...valid,
+    previewSamples: [{ timeMs: 22, ball: { x: 1.2, y: 0.4 } }] }), /refresh/);
+});
+
 test("parses arbitrary validation source paths", () => {
   assert.deepEqual(parsePrepareArgs(["--input", "D:/clip.mov", "--id", "behind-01", "--move", "behind-the-back"]), { input: "D:/clip.mov", id: "behind-01", move: "behind-the-back", segmentSeconds: 20 });
   assert.deepEqual(parsePrepareArgs(["--input", "D:/mixed.mov", "--id", "mixed-01", "--move", "mixed", "--duration-seconds", "84"]), { input: "D:/mixed.mov", id: "mixed-01", move: "mixed", segmentSeconds: 20, durationSeconds: 84 });
@@ -141,6 +158,20 @@ test("validates observation exports before tuning or evaluation", () => {
   assert.throws(() => validateAnalysisExport(data, "clip-b"), /belongs to/);
   assert.throws(() => validateAnalysisExport({ ...data, observations: [observation, { ...observation, timeMs: 0 }] }), /out-of-order/);
   assert.throws(() => validateAnalysisExport({ ...data, observations: [{ ...observation, ball: { x: 1.1, y: 0.5 } }] }), /ball position/);
+});
+
+test("acquisition metadata belongs to the immediately preceding missing observation", () => {
+  const first = { timeMs: 0, poseConfidence: 0.9, ballConfidence: 0, ball: null };
+  const acquisitionBox = { timeMs: 0, point: { x: 0.35, y: 0.53 }, confidence: 0.45, size: 0.06, detectorId: "model" };
+  const next = { ...first, timeMs: 80, ball: { x: 0.4, y: 0.6 }, ballMeasured: true, ballConfidence: 0.66, acquisitionBox };
+  const data = { schemaVersion: 2, sampleIntervalMs: 80, observations: [first, next], labels: [], result: null };
+  assert.deepEqual(validateAnalysisExport(data).observations[1].acquisitionBox, acquisitionBox);
+  for (const bad of [{ timeMs: 20 }, { point: { x: -1, y: 0 } }, { detectorId: "ball-temporal-v1" },
+    { size: 0 }, { confidence: NaN }]) {
+    assert.throws(() => validateAnalysisExport({ ...data, observations: [first,
+      { ...next, acquisitionBox: { ...acquisitionBox, ...bad } }] }), /acquisition/);
+  }
+  assert.throws(() => validateAnalysisExport({ ...data, observations: [{ ...first, ball: next.ball }, next] }), /acquisition/);
 });
 
 test("round-trips finite metric world landmarks and rejects malformed depth data", () => {

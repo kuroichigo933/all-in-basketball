@@ -91,6 +91,8 @@ export type BallIdentityReport = {
     maximumMatchedOffsetMs: number;
   };
   provenance: {
+    /** Correct tracked positions, grouped by evidence on that very frame. */
+    localized: { measured: number; predicted: number; unknown: number };
     ballObservations: number;
     explicitlyClassifiedBallObservations: number;
     rawMetricsAvailable: boolean;
@@ -102,6 +104,8 @@ export type BallIdentityReport = {
 
 export type BallIdentityEvaluationOptions = {
   timestampToleranceMs?: number;
+  /** Source-time diagnostic: prohibit credit from a later camera image. */
+  pastOnly?: boolean;
   /** A prediction at or inside this many annotated ball radii is localized correctly. */
   maximumCenterErrorRadii?: number;
 };
@@ -159,6 +163,7 @@ function matchByTimestamp(
   labels: BallIdentityEvaluationLabel[],
   observations: BallIdentityObservation[],
   toleranceMs: number,
+  pastOnly = false,
 ): LabelObservationMatch[] {
   const matches = labels.map((label) => ({ label, observation: null, offsetMs: null })) as LabelObservationMatch[];
   type Cell = { count: number; offset: number; choice: "label" | "observation" | "match" | "done" };
@@ -176,7 +181,7 @@ function matchByTimestamp(
       }
       if (labelIndex < labels.length && observationIndex < observations.length) {
         const offset = Math.abs(labels[labelIndex].timeMs - observations[observationIndex].timeMs);
-        if (offset <= toleranceMs) {
+        if (offset <= toleranceMs && (!pastOnly || observations[observationIndex].timeMs <= labels[labelIndex].timeMs)) {
           const rest = table[labelIndex + 1][observationIndex + 1];
           const match: Cell = { count: rest.count + 1, offset: rest.offset + offset, choice: "match" };
           if (better(match, best)) best = match;
@@ -312,22 +317,59 @@ function scoreCandidateOracle(matches: LabelObservationMatch[], maximumCenterErr
     medianNearestCenterErrorRadii: percentile(nearestErrors, 0.5), p95NearestCenterErrorRadii: percentile(nearestErrors, 0.95) };
 }
 
+const DEFAULT_TOLERANCE_MS = 60;
+const DEFAULT_MAX_ERROR_RADII = 1.25;
+
+/** Diagnostic only: use the same one-to-one timestamp assignment as the
+ * primary score. Missing samples and missing proposals are different failures.
+ * Nothing here changes the track or the set of labels being scored. */
+export function auditBallSelection(labels: BallIdentityEvaluationLabel[], ordered: BallIdentityObservation[]) {
+  if (!ordered.length || !ordered.every((o) => Array.isArray(o.ballCandidates))) return;
+  const unsampled: number[] = [], notProposed: number[] = [], notSelected: number[] = [];
+  for (const { label, observation } of matchByTimestamp(labels, ordered, DEFAULT_TOLERANCE_MS)) {
+    if (label.visibility !== "visible") continue;
+    if (!observation) {
+      unsampled.push(label.timeMs);
+      continue;
+    }
+    const hit = (point: Point) => centerErrorRadii(point, label.box) <= DEFAULT_MAX_ERROR_RADII;
+    if (observation.ball && hit(observation.ball)) continue;
+    const candidates = observation.ballCandidates!;
+    if (!candidates.every((c) => c?.point && finite(c.point.x) && finite(c.point.y))) {
+      throw new Error("Invalid candidate point in camera audit.");
+    }
+    if (candidates.some((c) => hit(c.point))) notSelected.push(label.timeMs);
+    else notProposed.push(label.timeMs);
+  }
+  return { unsampled, notProposed, notSelected };
+}
+
 export function evaluateBallIdentity(
   unvalidatedLabels: unknown,
   observations: BallIdentityObservation[],
   options: BallIdentityEvaluationOptions = {},
 ): BallIdentityReport {
   const labels = validateBallIdentityEvaluationLabels(unvalidatedLabels);
-  const timestampToleranceMs = options.timestampToleranceMs ?? 60;
-  const maximumCenterErrorRadii = options.maximumCenterErrorRadii ?? 1.25;
+  const timestampToleranceMs = options.timestampToleranceMs ?? DEFAULT_TOLERANCE_MS;
+  const maximumCenterErrorRadii = options.maximumCenterErrorRadii ?? DEFAULT_MAX_ERROR_RADII;
   if (!finite(timestampToleranceMs) || timestampToleranceMs < 0) throw new Error("timestampToleranceMs must be non-negative.");
   if (!finite(maximumCenterErrorRadii) || maximumCenterErrorRadii <= 0) throw new Error("maximumCenterErrorRadii must be positive.");
   const ordered = [...observations].sort((a, b) => a.timeMs - b.timeMs);
-  const matches = matchByTimestamp(labels, ordered, timestampToleranceMs);
+  const matches = matchByTimestamp(labels, ordered, timestampToleranceMs, options.pastOnly);
   const ballObservations = ordered.filter((observation) => observation.ball !== null).length;
   const explicitlyClassifiedBallObservations = ordered.filter((observation) => observation.ball !== null && typeof observation.ballMeasured === "boolean" && (!observation.ballMeasured || Boolean(observation.ballMeasurement))).length;
   const rawMetricsAvailable = explicitlyClassifiedBallObservations === ballObservations;
   const tracked = scoreMatches(matches, (observation) => observation.ball, maximumCenterErrorRadii);
+  const localized = { measured: 0, predicted: 0, unknown: 0 };
+  // Reuse the assignment, including failed samples. Filtering predictions
+  // before matching would let a different frame take their place.
+  for (const { label, observation } of matches) {
+    if (label.visibility !== "visible" || !observation?.ball ||
+        !(centerErrorRadii(observation.ball, label.box) <= maximumCenterErrorRadii)) continue;
+    if (observation.ballMeasured === true) localized.measured++;
+    else if (observation.ballMeasured === false) localized.predicted++;
+    else localized.unknown++;
+  }
   const raw = rawMetricsAvailable ? scoreMatches(matches, (observation) => observation.ballMeasured ? observation.ballMeasurement ?? null : null, maximumCenterErrorRadii) : null;
   const candidateOracle = scoreCandidateOracle(matches, maximumCenterErrorRadii);
   const occlusion = scoreOcclusions(matches);
@@ -351,7 +393,7 @@ export function evaluateBallIdentity(
       unmatchedLabels,
       maximumMatchedOffsetMs: matchedOffsets.length ? Math.max(...matchedOffsets) : 0,
     },
-    provenance: { ballObservations, explicitlyClassifiedBallObservations, rawMetricsAvailable, sources, detectors },
+    provenance: { localized, ballObservations, explicitlyClassifiedBallObservations, rawMetricsAvailable, sources, detectors },
     warnings,
   };
 }

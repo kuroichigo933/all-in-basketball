@@ -40,6 +40,27 @@ test("resolved detection is reproducible from exposed rule candidates", () => {
   assert.deepEqual(detectMoves(observations), resolveMoveDetections(detectMoveCandidates(observations)));
 });
 
+test("a pose gap cannot turn off-screen motion into a release", () => {
+  const release = [frame(0, 0.3), frame(80, 0.38)].map(o => ({ ...o, ballSource: "motion" as const,
+    leftWrist: { x: -0.04, y: 0.45, visibility: 0.6 }, rightWrist: { x: 0.01, y: 0.4, visibility: 0.1 } }));
+  const arrival = [frame(405, 0.6), frame(470, 0.7)];
+  assert.deepEqual(detectMoveCandidates([...release, ...arrival]), []);
+  const visible = release.map(o => ({ ...o, leftWrist: { x: 0.31, y: 0.5, visibility: 0.7 } }));
+  assert.equal(detectMoveCandidates([...visible, ...arrival]).length, 1);
+});
+
+test("a single motion peak below the knee does not shorten a measured catch", () => {
+  const bounce = [frame(0, 0.3), frame(140, 0.4), frame(230, 0.51),
+    { ...frame(340, 0.72, 0.8), ballSource: "motion" as const }];
+  assert.deepEqual(detectMoveCandidates(bounce), []);
+  const caught = { ...frame(480, 0.7), ballSource: "detected" as const };
+  assert.equal(detectMoveCandidates([...bounce, caught])[0]?.endMs, 480);
+  assert.deepEqual(detectMoveCandidates([...bounce, { ...caught, ballSource: "motion" }]), []);
+  const latePeak = [...bounce.slice(0, -1), { ...bounce[3], timeMs: 410 }];
+  assert.equal(detectMoveCandidates([...latePeak, { ...caught, timeMs: 630 }])[0]?.endMs, 630);
+  assert.equal(detectMoveCandidates([...latePeak, { ...caught, timeMs: 730 }])[0]?.endMs, 410);
+});
+
 test("metric handoff uses sustained wrist depth and rejects an above-hip pass", () => {
   const transfer = [0.3, 0.35, 0.46, 0.56, 0.65, 0.7].map((x, i) => ({
     ...frame(i * 100, x, 0.49),
@@ -50,10 +71,179 @@ test("metric handoff uses sustained wrist depth and rejects an above-hip pass", 
     rightWristWorld: { x: 0.3, y: 0.3, z: -0.65 },
   }));
   assert.equal(detectMoves(transfer)[0]?.move, "crossover");
+  const shoes = transfer.map((o, i) => i < 3 ? {
+    ...o, ball: { x: o.ball!.x, y: 0.9 }, ballSource: "detected" as const,
+    ballDetectorId: "ball-patch-v1", floor: { y: 0.87, aspect: 0.56 },
+    leftWrist: { x: 0.35, y: 0.38 }, rightWrist: { x: 0.68, y: 0.38 },
+  } : o);
+  assert.deepEqual(detectMoves(shoes), []);
+  assert.deepEqual(detectMoves(shoes.map((o, i) => i < 3 ? { ...o, ballSource: "motion" as const } : o)), []);
+  assert.equal(detectMoves(shoes.map((o, i) => i < 3 ? { ...o, ballDetectorId: "sports-ball" } : o)).length, 1);
+  const dense = [0.3, 0.37, 0.37, 0.43, 0.43, 0.48, 0.51, 0.52, 0.54, 0.7].map((x, i) => ({
+    ...transfer[0], timeMs: i * 67, ball: { x, y: 0.52 }, ballSource: "detected" as const, ballMeasured: true,
+  }));
+  const catchFrame = { ...dense[9], timeMs: 670 };
+  assert.equal(detectMoveCandidates(dense)[0]?.move, "behind-the-back");
+  assert.equal(detectMoves(dense).length, 0);
+  assert.equal(detectMoves([...dense, { ...catchFrame, ballSource: "motion" }]).length, 0);
+  assert.equal(detectMoves([...dense, catchFrame])[0]?.move, "crossover");
+  const noisyCenter = [0.3, 0.35, 0.52, 0.48, 0.65, 0.7].map((x, i) => ({
+    ...transfer[i], ball: { x, y: 0.49 },
+  }));
+  assert.deepEqual(detectMoves(noisyCenter).map((event) => event.move), ["crossover"]);
+  const startupCatch = transfer.map((o) => ({ ...o, leftWrist: { ...o.leftWrist, visibility: 0.15 } }));
+  const visibleRelease = transfer.map((o) => ({ ...o, rightWrist: { ...o.rightWrist, visibility: 0.15 } }));
+  assert.equal(detectMoves(visibleRelease)[0]?.move, "crossover");
+  const alreadyCaught = transfer.map((o) => ({ ...o, leftWrist: o.rightWrist, rightWrist: o.ball! }));
+  assert.deepEqual(detectMoves(alreadyCaught), []);
+  assert.deepEqual(detectMoves(startupCatch), []);
+  const established = [frame(0, 0.4), ...startupCatch.map((o) => ({ ...o, timeMs: o.timeMs + 600 }))];
+  assert.equal(detectMoves(established)[0]?.move, "crossover");
   const highPass = transfer.map((item) => ({ ...item, ball: { ...item.ball!, y: 0.44 } }));
   assert.equal(detectMoves(highPass).length, 0);
+  const carry = transfer.map((o) => ({ ...o, timeMs: o.timeMs * 2 }));
+  assert.equal(detectMoves(carry).length, 0);
+  const lowering = carry.map((o, i) => ({ ...o, ball: { ...o.ball!, y: 0.48 + i * 0.04 } }));
+  assert.equal(detectMoves(lowering).length, 0);
+  const bounce = carry.map((o, i) => i === 3 ? { ...o, ball: { ...o.ball!, y: 0.7 } } : o);
+  assert.equal(detectMoves(bounce)[0]?.move, "crossover");
   const unmeasured = transfer.map((item) => ({ ...item, ballSource: "interpolated" as const }));
   assert.equal(detectMoves(unmeasured).length, 0);
+});
+
+test("a low release behind a knee survives the later forward reach in both directions", () => {
+  const transfer = [0.33, 0.37, 0.42, 0.48, 0.55, 0.61, 0.67, 0.7].map((x, i) => ({
+    ...frame(i * 100, x, 0.8),
+    leftKnee: { x: 0.32, y: 0.7 }, rightKnee: { x: 0.68, y: 0.7 },
+    leftWrist: { x, y: 0.67 },
+    leftShoulderWorld: { x: -0.25, y: 0, z: 0 }, rightShoulderWorld: { x: 0.25, y: 0, z: 0 },
+    leftHipWorld: { x: -0.15, y: 0.4, z: 0 }, rightHipWorld: { x: 0.15, y: 0.4, z: 0 },
+    leftKneeWorld: { x: -0.42, y: 0.8, z: 0 }, rightKneeWorld: { x: 0.42, y: 0.8, z: 0 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: i < 3 ? -0.2 : -0.65 },
+    rightWristWorld: { x: 0.3, y: 0.3, z: -0.65 },
+  }));
+  const wrap = (obs: MotionObservation[]) => detectMoves(obs).filter((d) => d.releaseGeometry === "low-wrap");
+  assert.deepEqual(wrap(transfer).map((d) => d.move), ["between-the-legs"]);
+  const opposite = transfer.map((o) => ({ ...o, ball: { x: 1 - o.ball!.x, y: o.ball!.y },
+    leftWrist: o.rightWrist, rightWrist: { x: 1 - o.leftWrist.x, y: o.leftWrist.y },
+    leftWristWorld: o.rightWristWorld, rightWristWorld: o.leftWristWorld }));
+  assert.equal(wrap(opposite).length, 1);
+  assert.equal(wrap(transfer.map((o) => ({ ...o, leftWristWorld: o.rightWristWorld }))).length, 0);
+  assert.equal(wrap(transfer.map((o, i) => i < 2 ? { ...o, ballSource: "interpolated" } : o)).length, 0);
+  assert.equal(wrap(transfer.slice(0, 6)).length, 0);
+  // An outside return above the knee ends the earlier low dribble.
+  const outside = transfer.map((o, i) => i === 2 ? { ...o, ball: { x: 0.1, y: 0.58 } } : o);
+  assert.equal(wrap(outside).length, 0);
+  assert.equal(wrap(outside.map((o, i) => i === 2 ? { ...o, ballSource: "interpolated" } : o)).length, 1);
+  assert.equal(wrap(transfer.map((o, i) => i >= 4 ? { ...o, timeMs: o.timeMs + 500 } : o)).length, 0);
+});
+
+test("a side-on far-to-near bounce wraps behind the hip even when it returns to the same screen side", () => {
+  const wrap = (direction: number): MotionObservation[] => [
+    [0.57, 0.55], [0.52, 0.59], [0.47, 0.65], [0.46, 0.8], [0.47, 0.71], [0.5, 0.6],
+  ].map(([x, y], i) => {
+    const at = (x: number, y: number) => ({ x: 0.5 + (x - 0.5) * direction, y });
+    return {
+      ...frame(i * 100, at(x, y).x, y), ballMeasured: true, ballSource: "detected",
+      leftHip: at(0.49, 0.55), rightHip: at(0.51, 0.55),
+      leftShoulder: at(0.55, 0.4), rightShoulder: at(0.57, 0.4),
+      leftKnee: at(0.54, 0.72), rightKnee: at(0.56, 0.72),
+      leftWrist: at(0.57, 0.55), rightWrist: at(0.5, 0.6),
+      leftWristWorld: { x: 0, y: 0, z: 0.15 }, rightWristWorld: { x: 0, y: 0, z: -0.2 },
+      leftHipWorld: { x: 0, y: 0, z: 0.1 }, rightHipWorld: { x: 0, y: 0, z: -0.1 },
+      leftShoulderWorld: { x: 0, y: 0, z: 0.18 }, rightShoulderWorld: { x: 0, y: 0, z: -0.18 },
+      leftKneeWorld: { x: 0, y: 0, z: 0.12 }, rightKneeWorld: { x: 0, y: 0, z: -0.12 },
+    };
+  });
+  const profile = (obs: MotionObservation[]) => detectMoves(obs).filter((m) => m.releaseGeometry === "profile-bounce");
+  for (const direction of [-1, 1]) {
+    const o = wrap(direction);
+    assert.deepEqual(profile(o).map((m) => m.move), ["behind-the-back"]);
+    assert.equal(profile(o.map((p) => ({ ...p, ball: { ...p.ball!, y: 0.6 } }))).length, 0);
+    assert.equal(profile(o.map((p) => ({ ...p, leftWrist: { ...p.leftWrist, visibility: 0 } }))).length, 0);
+    assert.equal(profile(o.map((p) => ({ ...p, rightWrist: p.leftWrist }))).length, 0);
+    assert.equal(profile(o.map((p, i) => i === 3 ? { ...p, ballMeasured: false } : p)).length, 0);
+    assert.equal(profile(o.map((p, i) => i === 5 ? { ...p, leftHipWorld: p.rightHipWorld } : p)).length, 0);
+    assert.equal(profile(o.map((p) => ({ ...p, ball: { ...p.ball!, x: 0.5 + direction * 0.06 } }))).length, 0);
+  }
+});
+
+test("a near-hand release in profile requires descent, rear bounce and sustained far-hand control", () => {
+  const wrap = (direction: number): MotionObservation[] => [
+    [0.54, 0.57], [0.485, 0.67], [0.46, 0.81], [0.47, 0.71], [0.52, 0.57], [0.54, 0.56],
+  ].map(([x, y], i) => {
+    const at = (x: number, y: number) => ({ x: 0.5 + (x - 0.5) * direction, y });
+    const turning = i > 3;
+    return {
+      ...frame(i * 100, at(x, y).x, y), ballMeasured: true, ballSource: "detected",
+      leftHip: at(0.49, 0.55), rightHip: at(0.51, 0.55),
+      leftShoulder: at(0.54, 0.4), rightShoulder: at(0.56, 0.4),
+      leftKnee: at(0.54, 0.72), rightKnee: at(0.56, 0.72),
+      rightWrist: i === 0 ? at(0.54, 0.54) : at(0.46, 0.61),
+      leftWrist: turning ? at(x, y - 0.02) : at(0.62, 0.57),
+      leftWristWorld: { x: 0, y: 0, z: 0.15 }, rightWristWorld: { x: 0, y: 0, z: -0.2 },
+      leftHipWorld: { x: 0, y: 0, z: 0.1 }, rightHipWorld: { x: 0, y: 0, z: -0.1 },
+      leftShoulderWorld: { x: turning ? 0.2 : 0, y: 0, z: 0.15 },
+      rightShoulderWorld: { x: turning ? -0.2 : 0, y: 0, z: -0.15 },
+      leftKneeWorld: { x: 0, y: 0, z: 0.12 }, rightKneeWorld: { x: 0, y: 0, z: -0.12 },
+    };
+  });
+  const profile = (obs: MotionObservation[]) =>
+    detectMoves(obs).filter((m) => m.releaseGeometry === "profile-bounce");
+  for (const direction of [-1, 1]) {
+    const o = wrap(direction);
+    assert.deepEqual(profile(o).map((m) => m.move), ["behind-the-back"]);
+    assert.equal(profile(o.slice(0, -1)).length, 0);
+    for (const index of [0, 1, 2, 3, 4, 5]) {
+      assert.equal(profile(o.map((p, i) => i === index ? { ...p, ballMeasured: false } : p)).length, 0);
+    }
+    assert.equal(profile(o.map((p, i) => i < 4 ? p : { ...p, leftWrist: p.rightWrist, rightWrist: p.leftWrist })).length, 0);
+    assert.equal(profile(o.map((p) => ({ ...p, leftWristWorld: p.rightWristWorld }))).length, 0);
+    assert.equal(profile(o.map((p, i) => i !== 2 ? p : { ...p, ball: { x: 0.5, y: 0.81 } })).length, 0);
+    assert.equal(profile(o.map((p, i) => i < 4 ? p : { ...p, timeMs: p.timeMs + 400 })).length, 0);
+  }
+});
+
+test("a measured rear reception can settle a profile bounce when the releasing hand was in front", () => {
+  const profile = [0.3, 0.35, 0.43, 0.49, 0.53, 0.59, 0.66, 0.7].map((x, i) => ({
+    ...frame(i * 100, x, [0.56, 0.57, 0.59, 0.6, 0.68, 0.64, 0.57, 0.56][i]),
+    leftShoulder: { x: 0.4, y: 0.2 }, rightShoulder: { x: 0.6, y: 0.2 },
+    leftShoulderWorld: { x: -0.25, y: 0, z: 0 }, rightShoulderWorld: { x: 0.25, y: 0, z: 0 },
+    leftHipWorld: { x: -0.15, y: 0.4, z: 0 }, rightHipWorld: { x: 0.15, y: 0.4, z: 0 },
+    leftKneeWorld: { x: -0.2, y: 0.8, z: 0 }, rightKneeWorld: { x: 0.2, y: 0.8, z: 0 },
+    leftWrist: { x: i < 5 ? x : 0.3, y: 0.58 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: -0.6 }, rightWristWorld: { x: 0.3, y: 0.3, z: 0.12 },
+  }));
+  const rear = (obs: MotionObservation[]) => detectMoves(obs).find((d) => d.move === "behind-the-back");
+  assert.ok(rear(profile)?.evidence.some((e) => e.includes("rear wrist reception")));
+  assert.equal(rear(profile.map((o, i) => i === 6 ? { ...o, rightWrist: { ...o.rightWrist, visibility: 0 } } : o)), undefined);
+  assert.equal(rear(profile.map((o) => ({ ...o, ball: { ...o.ball!, y: 0.57 } }))), undefined);
+});
+
+test("narrow metric knees require low wrist reach to support a wide projected transfer", () => {
+  const rear = [0.3, 0.35, 0.46, 0.56, 0.65, 0.7].map((x, i) => ({
+    ...frame(i * 100, x, 0.51),
+    leftShoulder: { x: 0.4, y: 0.2 }, rightShoulder: { x: 0.6, y: 0.2 },
+    leftKnee: { x: 0.32, y: 0.75 }, rightKnee: { x: 0.68, y: 0.75 },
+    leftShoulderWorld: { x: -0.25, y: 0, z: 0 }, rightShoulderWorld: { x: 0.25, y: 0, z: 0 },
+    leftHipWorld: { x: -0.15, y: 0.4, z: 0 }, rightHipWorld: { x: 0.15, y: 0.4, z: 0 },
+    leftKneeWorld: { x: -0.4, y: 0.8, z: 0 }, rightKneeWorld: { x: 0.4, y: 0.8, z: 0 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: -0.2 }, rightWristWorld: { x: 0.3, y: 0.3, z: -0.2 },
+  }));
+  assert.equal(detectMoves(rear)[0]?.move, "behind-the-back");
+  const through = rear.map((o) => ({ ...o, leftWrist: { x: 0.5, y: 0.55 } }));
+  assert.equal(detectMoves(through)[0]?.move, "between-the-legs");
+  const narrow = rear.map((o) => ({ ...o,
+    leftKnee: { x: 0.42, y: 0.75 }, rightKnee: { x: 0.58, y: 0.75 },
+    leftKneeWorld: { x: -0.2, y: 0.8, z: 0 }, rightKneeWorld: { x: 0.2, y: 0.8, z: 0 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: 0.1 }, rightWristWorld: { x: 0.3, y: 0.3, z: 0.1 },
+  }));
+  assert.equal(detectMoves(narrow).length, 0, "a flat side-on path is not a bounce");
+  const onlyReference = rear.map((o, i) => ({ ...o,
+    ball: { ...o.ball!, x: [0.3, 0.35, 0.46, 0.49, 0.65, 0.7][i] },
+    ballDetectorId: i < 4 ? "sports-ball" : "session-appearance-v1",
+  }));
+  assert.equal(detectMoves(onlyReference).length, 0, "a reference alone cannot override four same-side sightings");
 });
 
 test("metric world depth rejects front-body projections without affecting legacy observations", () => {
@@ -406,6 +596,139 @@ test("requires path or depth support for a moderate-stance crossing below the kn
   assert.ok(moves.some((move) => move.move === "behind-the-back"));
 });
 
+test("a low, spread handoff is not narrowed by the setup and recovery steps", () => {
+  const sequence = [0.64, 0.7, 0.68, 0.63, 0.56, 0.48, 0.46, 0.41, 0.37, 0.36, 0.45].map((x, i) => {
+    const spread = i >= 4 && i <= 8 ? 0.178 : 0.16;
+    return {
+      ...frame(i * 100, x, i === 4 || i === 5 ? 0.8 : 0.49),
+      leftShoulder: { x: 0.4, y: 0.2 }, rightShoulder: { x: 0.6, y: 0.2 },
+      leftKnee: { x: 0.5 - spread, y: 0.75 }, rightKnee: { x: 0.5 + spread, y: 0.75 },
+      leftWrist: { x: 0.5, y: 0.55, z: 0.1 }, rightWrist: { x: 0.68, y: 0.48, z: 0.1 },
+      leftShoulderWorld: { x: -0.25, y: 0.1 }, rightShoulderWorld: { x: 0.25, y: 0.1 },
+      leftHipWorld: { x: -0.15, y: 0.4 }, rightHipWorld: { x: 0.15, y: 0.4 },
+      leftKneeWorld: { x: -0.445, y: 0.8 }, rightKneeWorld: { x: 0.445, y: 0.8 },
+      leftWristWorld: { x: -0.3, y: 0.3, z: -0.35 }, rightWristWorld: { x: 0.3, y: 0.3, z: -0.35 },
+    };
+  });
+  assert.equal(detectMoveCandidates(sequence)[0]?.move, "behind-the-back");
+  assert.equal(detectMoves(sequence)[0]?.move, "between-the-legs");
+  const upright = sequence.map((o) => ({ ...o, leftWrist: { ...o.leftWrist, y: 0.4 } }));
+  assert.equal(detectMoves(upright)[0]?.move, "behind-the-back");
+  const low = sequence.map((o, i) => ({
+    ...o, ball: { ...o.ball!, y: i >= 4 ? 0.8 : 0.49 },
+    leftWristWorld: { ...o.leftWristWorld, z: -0.55 }, rightWristWorld: { ...o.rightWristWorld, z: -0.55 },
+  }));
+  assert.equal(detectMoveCandidates(low)[0]?.move, "behind-the-back");
+  assert.deepEqual(detectMoves(low), [], "no crossover from wrist depth while the ball is still below both knees");
+  const caught = low.map((o, i) => i >= 8 ? { ...o, ball: { ...o.ball, y: 0.65 } } : o);
+  assert.equal(detectMoves(caught)[0]?.move, "crossover");
+});
+
+test("a low reach in a spread stance needs extra travel to override a leg transfer", () => {
+  const pass = (reach: number) => [0.5 - reach, 0.32, 0.43, 0.57, 0.68, 0.5 + reach].map((x, i) => ({
+    ...frame(i * 100, x),
+    leftShoulder: { x: 0.4, y: 0.2 }, rightShoulder: { x: 0.6, y: 0.2 },
+    leftKnee: { x: 0.326, y: 0.75 }, rightKnee: { x: 0.674, y: 0.75 },
+    leftWrist: { x: 0.5, y: 0.55 },
+    leftShoulderWorld: { x: -0.25, y: 0.1 }, rightShoulderWorld: { x: 0.25, y: 0.1 },
+    leftHipWorld: { x: -0.15, y: 0.4 }, rightHipWorld: { x: 0.15, y: 0.4 },
+    leftKneeWorld: { x: -0.43, y: 0.8 }, rightKneeWorld: { x: 0.43, y: 0.8 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: -0.46 }, rightWristWorld: { x: 0.3, y: 0.3, z: -0.46 },
+  }));
+  assert.equal(detectMoves(pass(0.24))[0]?.move, "between-the-legs");
+  assert.equal(detectMoves(pass(0.33))[0]?.move, "crossover");
+  const foreshortened = pass(0.265).map(o => ({
+    ...o, leftKneeWorld: { x: -0.46, y: 0.8 }, rightKneeWorld: { x: 0.46, y: 0.8 },
+  }));
+  assert.equal(detectMoveCandidates(foreshortened)[0]?.move, "between-the-legs");
+  assert.equal(detectMoves(foreshortened)[0]?.move, "between-the-legs");
+});
+
+function metricPass(xs: number[], spread = 1.79) {
+  return xs.map((x, i) => {
+    const z = i === 2 || i === 3 ? -0.6 : -0.3;
+    return {
+      ...frame(i * 100, x), ballMeasured: true, ballSource: "detected" as const,
+      leftShoulder: { x: 0.4, y: 0.2 }, rightShoulder: { x: 0.6, y: 0.2 },
+      leftKnee: { x: 0.326, y: 0.75 }, rightKnee: { x: 0.674, y: 0.75 },
+      leftShoulderWorld: { x: -0.25, y: 0.1 }, rightShoulderWorld: { x: 0.25, y: 0.1 },
+      leftHipWorld: { x: -0.15, y: 0.4 }, rightHipWorld: { x: 0.15, y: 0.4 },
+      leftKneeWorld: { x: -spread / 4, y: 0.8 }, rightKneeWorld: { x: spread / 4, y: 0.8 },
+      leftWristWorld: { x: -0.3, y: 0.3, z, visibility: 0.9 },
+      rightWristWorld: { x: 0.3, y: 0.3, z, visibility: 0.9 },
+    };
+  });
+}
+
+test("a brief forward reach needs two visible wrists at two measured central samples", () => {
+  const pass = metricPass([0.16, 0.29, 0.42, 0.58, 0.71, 0.84]);
+  assert.equal(detectMoves(pass)[0]?.move, "crossover");
+  pass[2].ballMeasured = false;
+  assert.notEqual(detectMoves(pass)[0]?.move, "crossover");
+  pass[2].ballMeasured = true;
+  pass[2].rightWristWorld.visibility = 0.1;
+  assert.notEqual(detectMoves(pass)[0]?.move, "crossover");
+});
+
+test("a measured crossing below lowered hands can resolve a sparse wide-stance handoff", () => {
+  const pass = metricPass([0.28, 0.32, 0.42, 0.58, 0.68, 0.72]);
+  pass[2].rightWristWorld.z = -0.3;
+  assert.equal(detectMoves(pass)[0]?.move, "between-the-legs");
+  pass[2].leftWrist.y = 0.4;
+  assert.notEqual(detectMoves(pass)[0]?.move, "between-the-legs");
+});
+
+test("a foreshortened leg transfer requires repeated visible forward reach from the same wrist", () => {
+  const pass = metricPass([0.28, 0.32, 0.42, 0.58, 0.68, 0.72], 1.65);
+  assert.equal(detectMoves(pass)[0]?.move, "behind-the-back");
+  for (const i of [2, 3]) pass[i].leftWrist = { x: 0.47, y: 0.56, visibility: 0.9 };
+  assert.equal(detectMoves(pass)[0]?.move, "between-the-legs");
+  pass[2].leftWristWorld.visibility = 0.1;
+  assert.equal(detectMoves(pass)[0]?.move, "behind-the-back");
+  pass[2].rightWrist = { x: 0.53, y: 0.56, visibility: 0.9 };
+  assert.equal(detectMoves(pass)[0]?.move, "behind-the-back");
+});
+
+test("a wide low crossing with sustained wrist reach preserves a through-leg release", () => {
+  const pass = metricPass([0.22, 0.32, 0.46, 0.54, 0.68, 0.78], 1.67).map((o, i) => ({
+    ...o, leftWrist: { x: i < 2 ? o.ball!.x : 0.48, y: 0.56, visibility: 0.9 },
+    leftWristWorld: { ...o.leftWristWorld, z: -0.45 },
+    rightWristWorld: { ...o.rightWristWorld, z: -0.45 },
+    leftKnee: { x: i === 2 ? 0.31 : 0.326, y: 0.75 },
+  }));
+  assert.equal(detectMoveCandidates(pass)[0]?.move, "between-the-legs");
+  assert.equal(detectMoves(pass)[0]?.move, "between-the-legs");
+  pass[2].rightWrist.y = 0.39;
+  assert.equal(detectMoves(pass)[0]?.move, "crossover");
+});
+
+test("distant patches across the body from both wrists cannot establish a release", () => {
+  const pickup = metricPass([0.18, 0.19, 0.21, 0.55, 0.72, 0.74]).map(o => ({
+    ...o, leftWrist: { x: 0.52, y: 0.56 }, ballDetectorId: "ball-temporal-v1",
+    leftShoulder: { x: 0.45, y: 0.2 }, rightShoulder: { x: 0.55, y: 0.2 },
+  }));
+  assert.deepEqual(detectMoves(pickup), []);
+  pickup[1].ballDetectorId = "mediapipe-efficientdet-sports-ball";
+  assert.equal(detectMoves(pickup).length, 1);
+});
+
+test("a measured release just before a sparse handoff preserves a wide front crossover", () => {
+  const poseOnly = { ...DEFAULT_MOVE_DETECTION_CONFIG, lateralTravelHipWidths: 10 };
+  const path = [0.2, 0.21, 0.42, 0.71, 0.79, 0.8, 0.77].map((x, i) => ({
+    ...frame([0, 199, 290, 400, 510, 590, 700][i], x),
+    leftShoulder: { x: 0.4, y: 0.2 }, rightShoulder: { x: 0.6, y: 0.2 },
+    leftKnee: { x: i === 3 ? 0.31 : 0.33, y: 0.75 }, rightKnee: { x: 0.68, y: 0.75 },
+    leftWrist: { x: i < 3 ? x : 0.5, y: 0.56 }, rightWrist: { x: i < 3 ? 0.5 : x, y: 0.56 },
+    leftShoulderWorld: { x: -0.25, y: 0.1 }, rightShoulderWorld: { x: 0.25, y: 0.1 },
+    leftHipWorld: { x: -0.15, y: 0.4 }, rightHipWorld: { x: 0.15, y: 0.4 },
+    leftKneeWorld: { x: -0.46, y: 0.8 }, rightKneeWorld: { x: 0.46, y: 0.8 },
+    leftWristWorld: { x: -0.3, y: 0.3, z: -0.47 }, rightWristWorld: { x: 0.3, y: 0.3, z: -0.47 },
+  }));
+  assert.equal(detectMoves(path, poseOnly)[0]?.move, "crossover");
+  const lost = path.map((o, i) => i === 1 ? { ...o, ballMeasured: false, ballSource: "interpolated" as const } : o);
+  assert.equal(detectMoves(lost, poseOnly)[0]?.move, "between-the-legs");
+});
+
 test("uses normalized wrist depth to distinguish a front-of-body crossover handoff", () => {
   const source = { ...frame(0, 0.62, 0.62), rightWrist: { x: 0.56, y: 0.62, z: 0, visibility: 0.95 } };
   const destination = { ...frame(300, 0.38, 0.62), leftWrist: { x: 0.44, y: 0.62, z: -1.6, visibility: 0.95 } };
@@ -445,6 +768,13 @@ test("detects a pose-supported crossover when measured wrist control switches ab
   const poseOnly = { ...DEFAULT_MOVE_DETECTION_CONFIG, lateralTravelHipWidths: 10 };
   const crossover = detectMoves(transfer, poseOnly).find((move) => move.move === "crossover");
   assert.ok(crossover); assert.match(crossover.evidence.join(" "), /control changed between wrists/);
+  const hidden = { ...plausible(frame(100, 0.5, 0.42)), ballSource: "interpolated" as const,
+    ballLikelyHidden: true, ballMeasured: false };
+  const crossing = [transfer[0], hidden, ...transfer.slice(1)];
+  assert.equal(detectMoves(crossing, poseOnly).filter((m) => m.move === "crossover").length, 1);
+  assert.deepEqual(detectMoves(crossing.slice(0, 3), poseOnly), []);
+  assert.deepEqual(detectMoves([transfer[0], { ...hidden, ballLikelyHidden: false }, ...transfer.slice(1)], poseOnly), []);
+  assert.deepEqual(detectMoves([transfer[0], hidden, { ...transfer[1], timeMs: 300 }, transfer[2]], poseOnly), []);
 });
 
 test("pose-supported crossover rejects one-frame wrist-control wobble", () => {

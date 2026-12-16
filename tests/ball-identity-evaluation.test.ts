@@ -99,6 +99,7 @@ test("refuses raw metrics when measured-versus-predicted provenance is ambiguous
   const report = evaluateBallIdentity([visible(0)], [legacy]);
   assert.equal(report.tracked.f1, 1);
   assert.equal(report.raw, null);
+  assert.deepEqual(report.provenance.localized, { measured: 0, predicted: 0, unknown: 1 });
   assert.equal(report.provenance.rawMetricsAvailable, false);
   assert.match(report.warnings[0], /provenance is missing/);
 });
@@ -109,6 +110,7 @@ test("separates raw acquisition from tracker prediction when provenance is expli
   assert.equal(report.raw?.truePositives, 1);
   assert.equal(report.raw?.falseNegatives, 1);
   assert.equal(report.raw?.recall, 0.5);
+  assert.deepEqual(report.provenance.localized, { measured: 1, predicted: 1, unknown: 0 });
 });
 
 test("validates normalized boxes and unique timestamps", () => {

@@ -23,6 +23,12 @@ test("live runtime gate requires a sustained run and the full target rate", () =
   assert.equal(summarizeLiveRuntimeDiagnostics(metrics(100), 10_000).gate, "pass");
 });
 
+test("diagnostics distinguish timestamped frames from fallback without guessing for legacy sessions", () => {
+  assert.equal(summarizeLiveRuntimeDiagnostics(metrics(120), 12_000).cameraSamples, undefined);
+  const report = summarizeLiveRuntimeDiagnostics({ ...metrics(120), timestampedSamples: 100 }, 12_000);
+  assert.deepEqual(report.cameraSamples, { timestamped: 100, videoElement: 20 });
+});
+
 test("live runtime diagnostics handle an empty session without non-finite values", () => {
   const report = summarizeLiveRuntimeDiagnostics(metrics(0), Number.NaN);
   assert.equal(report.observedInferenceFps, 0);

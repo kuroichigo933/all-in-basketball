@@ -10,7 +10,7 @@ import type { MoveName } from "@/lib/motion/types";
 import type { ExpectedMove } from "@/lib/motion/evaluate";
 import { ALL_MOVE_NAMES, validateBallCaptureMetadata, type BallCaptureMetadata } from "@/lib/motion/validation";
 import { detectMovingBallPixelCandidates, detectOrangeBallPixelCandidates, detectRoundBallPixelCandidates } from "@/lib/motion/colorBall";
-import { OnlineBallTracker, type BallMeasurement } from "@/lib/motion/onlineBallTracker";
+import { floorContactY, OnlineBallTracker, type BallMeasurement } from "@/lib/motion/onlineBallTracker";
 import { LIVE_MOVE_NAMES } from "@/lib/motion/liveMoveEvents";
 import { LiveSession, type EmittedMove } from "@/lib/motion/liveSession";
 import { summarizeSampling, type SamplingDiagnostics } from "@/lib/motion/sampling";
@@ -19,8 +19,12 @@ import { mapPointFromCrop, selectPoseBallCrop, selectPoseBallFocusCrop, type Nor
 import { evaluateBallIdentity, validateBallIdentityEvaluationLabels, type BallIdentityEvaluationLabel } from "@/lib/motion/evaluateBall";
 import { GENERIC_BALL_MODEL, MediaPipeBallDetector, resolvePreferredBallModel, type BallModelConfig, type BrowserBallDetector } from "@/lib/motion/browserBallDetector";
 import { rankBallCandidates } from "@/lib/motion/calibratedBallCandidateRanker";
-import { fuseBallMeasurements } from "@/lib/motion/ballMeasurementFusion";
-import { detectBallPatches } from "@/lib/motion/ballPatches";
+import { needsPatchSearch, searchBallPatches } from "@/lib/motion/ballPatches";
+import { BallAppearance } from "@/lib/motion/ballAppearance";
+import { modelExposure } from "@/lib/motion/modelExposure";
+import { alignDisplayMarker, refreshBallMarker, type PreviewSample } from "@/lib/motion/previewMarker";
+import { ballTrajectory } from "@/lib/motion/intermediateBall";
+import { LiveFrameClock, readLiveFrames, readPreviewFrames } from "@/lib/motion/liveCameraFrames";
 import { auditMoveLabelCoverage, auditRapidMoveLabels } from "@/lib/motion/auditMoveLabels";
 import { parseMoveLabelImportDocument, validateMoveLabels } from "@/lib/motion/moveLabelImport";
 import { DEFAULT_REVIEW_FPS, snapReviewTimeMs, stepReviewTimeMs } from "@/lib/motion/frameReview";
@@ -28,10 +32,10 @@ import { BallModelPassScheduler } from "@/lib/motion/ballModelPassScheduler";
 import { summarizeLiveRuntimeDiagnostics, type LiveRuntimeMetrics } from "@/lib/motion/liveRuntimeDiagnostics";
 
 const SAMPLE_INTERVAL_MS = 100;
-// Leave headroom for requestAnimationFrame quantization so a 10 FPS live
-// target does not collapse to 8.6 FPS when a 100 ms deadline misses one paint.
+// Leave headroom for animation-frame quantization at ~15 Hz on a 60 Hz
+// display. Keep 10 Hz as the minimum runtime health target.
 // Uploaded validation remains fixed at the auditable 100 ms cadence above.
-const LIVE_SAMPLE_INTERVAL_MS = 80;
+const LIVE_SAMPLE_INTERVAL_MS = 63;
 const LIVE_TARGET_INFERENCE_FPS = 10;
 const UI_METRICS_INTERVAL_MS = 250;
 const MAX_CLIP_SECONDS = 60;
@@ -41,7 +45,7 @@ const EMPTY_TRACKING = { playerDetected: false, source: "missing" as MotionObser
   averageInferenceMs: 0, maximumInferenceMs: 0, primaryPasses: 0, focusPasses: 0, skippedModelPasses: 0,
   runtimeGate: "insufficient-duration" as "insufficient-duration" | "pass" | "fail" };
 
-export default function AITracker() {
+export default function AITracker({ captureCandidates = false }: { captureCandidates?: boolean }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileUrlRef = useRef<string | null>(null);
@@ -50,6 +54,9 @@ export default function AITracker() {
   const cancelledRef = useRef(false);
   const liveActiveRef = useRef(false);
   const liveFrameRef = useRef<number | null>(null);
+  const stopReaderRef = useRef<(() => void) | null>(null);
+  const triedPreviewReaderRef = useRef(false);
+  const readerActivityRef = useRef(0);
   const liveStartedRef = useRef(0);
   const lastInferenceRef = useRef(0);
   const lastMetricsRenderRef = useRef(0);
@@ -58,11 +65,23 @@ export default function AITracker() {
   const emittedRef = useRef<EmittedMove[]>([]);
   const debugOverlayRef = useRef(true);
   const colorCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pendingBallRef = useRef<MotionObservation["intermediateBall"]>(undefined);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewRef = useRef<{ frame: MotionObservation; points: Point[]; trail: Point[] } | null>(null);
+  const displayRef = useRef<typeof previewRef.current>(null);
+  const displayMarkerRef = useRef<{ frame: MotionObservation; pixels: Uint8ClampedArray } | null>(null);
+  const previewSamplesRef = useRef<PreviewSample[]>([]);
+  const cameraFrameRef = useRef<HTMLCanvasElement | null>(null);
   const objectCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const exposureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const exposureRef = useRef({ timeMs: -Infinity, gain: 1 });
   const previousBallRef = useRef<Point | null>(null);
+  const previousPixelsTimeRef = useRef(-Infinity);
+  const previousPixelsIntervalRef = useRef(Infinity);
   const previousFramePixelsRef = useRef<Uint8ClampedArray | null>(null);
   const olderFramePixelsRef = useRef<Uint8ClampedArray | null>(null);
   const onlineBallTrackerRef = useRef(new OnlineBallTracker());
+  const appearanceRef = useRef(new BallAppearance());
   const ballModelPassSchedulerRef = useRef(new BallModelPassScheduler());
   const liveMetricsRef = useRef<LiveRuntimeMetrics & { lastTimeMs: number }>({ samples: 0, measuredBallSamples: 0, trackedBallSamples: 0, lastTimeMs: 0, maximumGapMs: 0,
     totalInferenceMs: 0, maximumInferenceMs: 0, primaryPasses: 0, focusPasses: 0, skippedModelPasses: 0 });
@@ -116,6 +135,7 @@ export default function AITracker() {
     return () => {
       cancelledRef.current = true;
       liveActiveRef.current = false;
+      stopReaderRef.current?.();
       if (liveFrameRef.current !== null) cancelAnimationFrame(liveFrameRef.current);
       const stream = video?.srcObject as MediaStream | null;
       stream?.getTracks().forEach((track) => track.stop());
@@ -139,6 +159,30 @@ export default function AITracker() {
 
   useEffect(() => {
     if (!live) return;
+    const video = videoRef.current;
+    const canvas = document.createElement("canvas");
+    canvas.dataset.displayOnly = "true";
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    let handle: number | undefined;
+    function align() {
+      if (!video || !liveActiveRef.current) return;
+      handle = video.requestVideoFrameCallback(align);
+      const snapshot = displayRef.current;
+      if (!context || !debugOverlayRef.current || !snapshot?.frame.ballMeasured ||
+          !video.videoWidth || video.paused || document.hidden) return;
+      const marker = displayMarkerRef.current;
+      const measured = marker?.frame ?? snapshot.frame;
+      const age = performance.now() - liveStartedRef.current - measured.timeMs;
+      if (age > 130) return;
+      const height = Math.round(320 * video.videoHeight / video.videoWidth);
+      if (canvas.width !== 320 || canvas.height !== height) { canvas.width = 320; canvas.height = height; }
+      context.drawImage(video, 0, 0, 320, height);
+      const pixels = context.getImageData(0, 0, 320, height).data;
+      const match = alignDisplayMarker(appearanceRef.current, measured, pixels, 320, height, age,
+        marker?.pixels ?? previousFramePixelsRef.current);
+      if (match) draw(snapshot.points, match.point, match.confidence, [...snapshot.trail, match.point], match.source);
+    }
+    if (video?.requestVideoFrameCallback) handle = video.requestVideoFrameCallback(align);
     const resume = () => {
       const video = videoRef.current;
       if (!liveActiveRef.current || !video?.srcObject) return;
@@ -154,6 +198,7 @@ export default function AITracker() {
     const frame = requestAnimationFrame(resume);
     return () => {
       cancelAnimationFrame(frame);
+      if (handle !== undefined) video?.cancelVideoFrameCallback(handle);
       document.removeEventListener("visibilitychange", resumeWhenVisible);
       document.removeEventListener("fullscreenchange", resume);
       window.removeEventListener("pageshow", resume);
@@ -269,17 +314,31 @@ export default function AITracker() {
     }
   }
 
-  function detectVisualBalls(video: HTMLVideoElement, points: Point[]): BallMeasurement[] {
-    if (points.length < 27) {
-      previousFramePixelsRef.current = null;
-      olderFramePixelsRef.current = null;
-      return [];
-    }
+  function readBallPixels(video: HTMLVideoElement | HTMLCanvasElement) {
     const canvas = colorCanvasRef.current ?? document.createElement("canvas"); colorCanvasRef.current = canvas;
-    const targetWidth = 320; const targetHeight = Math.max(1, Math.round(targetWidth * video.videoHeight / video.videoWidth));
+    const aspect = "videoWidth" in video ? video.videoHeight / video.videoWidth : video.height / video.width;
+    const targetWidth = 320; const targetHeight = Math.max(1, Math.round(targetWidth * aspect));
     if (canvas.width !== targetWidth || canvas.height !== targetHeight) { canvas.width = targetWidth; canvas.height = targetHeight; }
-    const context = canvas.getContext("2d", { willReadFrequently: true }); if (!context) return [];
+    const context = canvas.getContext("2d", { willReadFrequently: true }); if (!context) return null;
     context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return { pixels: context.getImageData(0, 0, canvas.width, canvas.height).data, canvas };
+  }
+
+  function detectVisualBalls(input: NonNullable<ReturnType<typeof readBallPixels>>, points: Point[], timeMs: number,
+    modelBoxes: BallMeasurement[], strong?: BallMeasurement): { candidates: BallMeasurement[]; likelyHidden: boolean } {
+    const { pixels, canvas } = input;
+    const elapsed = timeMs - previousPixelsTimeRef.current;
+    const priorInterval = previousPixelsIntervalRef.current;
+    previousPixelsIntervalRef.current = elapsed;
+    previousPixelsTimeRef.current = timeMs;
+    // On the live fast path, a compact disk in these pixels is already
+    // matched to multiple recent object boxes. Keep the difference history
+    // current even when we don't need another full-image component search.
+    if (strong) {
+      olderFramePixelsRef.current = previousFramePixelsRef.current;
+      previousFramePixelsRef.current = pixels;
+      return { candidates: [strong], likelyHidden: false };
+    }
     const visible = points.filter((point) => (point.visibility ?? 1) >= 0.35);
     const bounds = visible.length ? {
       left: Math.max(0, Math.min(...visible.map((point) => point.x)) - 0.22),
@@ -287,17 +346,30 @@ export default function AITracker() {
       top: Math.max(0, Math.min(...visible.map((point) => point.y)) + 0.1),
       bottom: Math.min(1, Math.max(...visible.map((point) => point.y)) + 0.12),
     } : undefined;
-    const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const center = (points[23].x + points[24].x) / 2;
+    const moving = detectMovingBallPixelCandidates(pixels, previousFramePixelsRef.current, canvas.width, canvas.height, bounds, previousBallRef.current, 8, olderFramePixelsRef.current);
+    const recovered = appearanceRef.current.recover(pixels, canvas.width, canvas.height, timeMs, modelBoxes, {
+      left: center - 0.36, right: center + 0.36, top: Math.min(points[15].y, points[16].y, points[23].y) - 0.14, bottom: 1,
+    }, previousBallRef.current, moving.filter((m) => m.confidence >= 0.2).map((m) => m.center), [points[23], points[24]]);
     const orange = detectOrangeBallPixelCandidates(pixels, canvas.width, canvas.height, bounds, previousBallRef.current);
-    const patches = detectBallPatches(pixels, canvas.width, canvas.height, {
+    const search = needsPatchSearch(modelBoxes);
+    const pose = {
       leftShoulder: points[11], rightShoulder: points[12], leftWrist: points[15], rightWrist: points[16],
       leftHip: points[23], rightHip: points[24], leftKnee: points[25], rightKnee: points[26],
-    }).filter((item) => item.confidence >= 0.65);
-    const round = patches.length ? [] : detectRoundBallPixelCandidates(pixels, canvas.width, canvas.height, bounds, previousBallRef.current, 8);
-    const moving = detectMovingBallPixelCandidates(pixels, previousFramePixelsRef.current, canvas.width, canvas.height, bounds, previousBallRef.current, 8, olderFramePixelsRef.current);
+    };
+    const prior = previousFramePixelsRef.current;
+    const useHistory = search && prior && elapsed >= 20 && elapsed <= 110 && !recovered.likelyHidden &&
+      appearanceRef.current.canUseTemporalPatches(timeMs);
+    const older = useHistory && elapsed <= 80 && priorInterval >= 20 && priorInterval <= 80
+      ? olderFramePixelsRef.current : null;
+    const patches = search ? searchBallPatches(pixels, canvas.width, canvas.height, pose, useHistory ? prior : null,
+      older, useHistory ? onlineBallTrackerRef.current.recentMeasurement(timeMs) : undefined) : [];
+    const resting = search && patches.length ? onlineBallTrackerRef.current.restingSearch(timeMs) : undefined;
+    const round = !search || (patches.length && !resting) ? [] :
+      detectRoundBallPixelCandidates(pixels, canvas.width, canvas.height, bounds, resting ?? previousBallRef.current, 8);
     olderFramePixelsRef.current = previousFramePixelsRef.current;
     previousFramePixelsRef.current = pixels;
-    return [
+    const candidates = [
       ...patches,
       ...orange.map((candidate) => ({ point: candidate.center, confidence: candidate.confidence, source: "color" as const,
         detectorId: candidate.detectorId, apparentSize: candidate.apparentSize, appearanceConfidence: candidate.appearanceConfidence })),
@@ -305,21 +377,53 @@ export default function AITracker() {
         detectorId: candidate.detectorId, apparentSize: candidate.apparentSize, appearanceConfidence: candidate.appearanceConfidence })),
       ...moving.map((candidate) => ({ point: candidate.center, confidence: candidate.confidence, source: "motion" as const,
         detectorId: candidate.detectorId, apparentSize: candidate.apparentSize, appearanceConfidence: candidate.appearanceConfidence })),
-    ].map((measurement) => applyPoseBallPrior(measurement, points));
+    ].map((measurement) => applyPoseBallPrior(measurement, points)).concat(recovered.candidates);
+    return { candidates, likelyHidden: recovered.likelyHidden };
   }
 
-  function inferObservation(video: HTMLVideoElement, timeMs: number, inferenceTimestamp: number) {
-    const poseResult = poseRef.current!.detectForVideo(video, inferenceTimestamp);
+  function inferObservation(video: HTMLVideoElement, timeMs: number, inferenceTimestamp: number, source?: VideoFrame | HTMLVideoElement) {
+    // A live video can advance while the synchronous pose and object passes
+    // run. Bind all three detectors to the same pixels without pausing preview.
+    let frame: HTMLVideoElement | HTMLCanvasElement = video;
+    if (video.srcObject) {
+      const canvas = cameraFrameRef.current ??= document.createElement("canvas");
+      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+      }
+      const context = canvas.getContext("2d", { alpha: false });
+      if (context) {
+        context.drawImage(source ?? video, 0, 0);
+        frame = canvas;
+      }
+    }
+    const poseResult = poseRef.current!.detectForVideo(frame, inferenceTimestamp);
     const points = (poseResult.landmarks[0] ?? []) as Point[];
     const worldPoints = (poseResult.worldLandmarks[0] ?? []) as Point[];
     const crop = selectPoseBallCrop(points, video.videoWidth, video.videoHeight);
+    // Sample near the middle of a 15 Hz interval. On slower cameras the
+    // pose pass alone may already span the next 30 Hz video frame.
+    let markerTime = !source && video.srcObject && crop && performance.now() - inferenceTimestamp >= 26
+      ? capturePreview(video) : null;
     const detectInCrop = (selectedCrop: NormalizedCrop, timestamp: number): BallMeasurement[] => {
       const canvas = objectCanvasRef.current ?? document.createElement("canvas"); objectCanvasRef.current = canvas;
       if (canvas.width !== 320 || canvas.height !== 320) { canvas.width = 320; canvas.height = 320; }
       const context = canvas.getContext("2d");
       if (!context) return [];
-      context.drawImage(video, selectedCrop.x * video.videoWidth, selectedCrop.y * video.videoHeight,
+      if ("filter" in context && (timeMs - exposureRef.current.timeMs >= 500 || timeMs <= exposureRef.current.timeMs)) {
+        const scene = exposureCanvasRef.current ??= document.createElement("canvas");
+        if (scene.width !== 24) { scene.width = 24; scene.height = 24; }
+        const small = scene.getContext("2d", { willReadFrequently: true });
+        if (small) {
+          small.drawImage(frame, 0, 0, 24, 24);
+          exposureRef.current = { timeMs, gain: modelExposure(small.getImageData(0, 0, 24, 24).data) };
+        }
+      }
+      const gain = exposureRef.current.gain;
+      if (gain > 1) context.filter = `brightness(${gain})`;
+      context.drawImage(frame, selectedCrop.x * video.videoWidth, selectedCrop.y * video.videoHeight,
         selectedCrop.width * video.videoWidth, selectedCrop.height * video.videoHeight, 0, 0, canvas.width, canvas.height);
+      if (gain > 1) context.filter = "none";
       return objectsRef.current!.detectForVideo(canvas, timestamp)
         .map((candidate) => ({ point: mapPointFromCrop(candidate.point, selectedCrop),
           confidence: candidate.confidence, source: "detected" as const, detectorId: candidate.detectorId,
@@ -328,14 +432,31 @@ export default function AITracker() {
     };
     const candidateFocusCrop = crop ? selectPoseBallFocusCrop(points, video.videoWidth, video.videoHeight) : null;
     const focusCrop = candidateFocusCrop && crop && candidateFocusCrop.width < crop.width * 0.95 ? candidateFocusCrop : null;
-    const modelPass = ballModelPassSchedulerRef.current.select(Boolean(crop), Boolean(focusCrop));
+    const scheduler = ballModelPassSchedulerRef.current;
+    const previous = video.srcObject ? liveSessionObservationsRef.current.at(-1) : undefined;
+    const check = crop && previous?.ballMeasured && previous.ball && timeMs - previous.timeMs < 150 &&
+      scheduler.canDefer() ? previous.ball : null;
+    const early = check ? readBallPixels(frame) : null;
+    const strong = early && check ? appearanceRef.current.strongMatch(early.pixels, early.canvas.width, early.canvas.height, timeMs, check) : undefined;
+    const modelPass = strong ? "skip" : scheduler.select(Boolean(crop), Boolean(focusCrop));
     const selectedCrop = modelPass === "focus" ? focusCrop : modelPass === "primary" ? crop : null;
     // A reliable player crop is required for acquisition, so a full-frame
     // object pass without one only consumes latency and cannot create a track.
     const modelMeasurements = selectedCrop ? detectInCrop(selectedCrop, inferenceTimestamp) : [];
     ballModelPassSchedulerRef.current.record(modelPass, modelMeasurements.length > 0);
-    const poseConfidence = points.length ? points.reduce((sum, point) => sum + (point.visibility ?? 1), 0) / points.length : 0;
-    const measurements = detectVisualBalls(video, points);
+    const poseConfidence = crop ? points.reduce((sum, point) => sum + (point.visibility ?? 1), 0) / points.length : 0;
+    // Capture the intermediate ball-only frame independently of rendering.
+    // This later reading can only enter history with the next pose.
+    if (!source && markerTime === null && video.srcObject && crop && performance.now() - inferenceTimestamp >= 27) {
+      markerTime = capturePreview(video);
+    }
+    const input = early ?? (crop && points.length >= 27 ? readBallPixels(frame) : null);
+    const { candidates: measurements, likelyHidden } = input ? detectVisualBalls(input, points, timeMs, modelMeasurements, strong)
+      : { candidates: [], likelyHidden: false };
+    if (!input) {
+      previousFramePixelsRef.current = null;
+      olderFramePixelsRef.current = null;
+    }
     measurements.push(...modelMeasurements);
     const rankedMeasurements = rankBallCandidates(measurements, {
       leftWrist: landmark(points, 15), rightWrist: landmark(points, 16), leftHip: landmark(points, 23),
@@ -344,11 +465,17 @@ export default function AITracker() {
     // Do not acquire a ball from full-frame background motion when no player
     // pose is reliable. An existing track still receives an empty update and
     // may predict through the normal short loss window.
-    const ballTrack = onlineBallTrackerRef.current.update(timeMs, fuseBallMeasurements(rankedMeasurements), Boolean(crop));
+    const floor = crop ? floorContactY(points, video.videoWidth / video.videoHeight) : undefined;
+    const ballTrack = onlineBallTrackerRef.current.updateRanked(timeMs, rankedMeasurements, Boolean(crop) && !likelyHidden, {
+      leftShoulder: points[11], rightShoulder: points[12], leftWrist: points[15], rightWrist: points[16],
+      leftHip: points[23], rightHip: points[24],
+      leftKnee: points[25], rightKnee: points[26],
+    }, video.srcObject ? pendingBallRef.current : undefined, floor);
     const ball = ballTrack?.point ?? null;
     const ballConfidence = ballTrack?.confidence ?? 0; previousBallRef.current = ball;
     const observation: MotionObservation = { timeMs, poseConfidence, playerDetected: Boolean(crop), ballConfidence, ball, ballSource: ballTrack?.source ?? "missing", ballMeasured: Boolean(ballTrack && !ballTrack.predicted), ballMeasurement: ballTrack?.measurementPoint, ballDetectorId: ballTrack?.detectorId,
-      ballMeasurementSize: ballTrack?.apparentSize,
+      ballMeasurementSize: ballTrack?.apparentSize, acquisitionBox: ballTrack?.acquisitionBox,
+      ballLikelyHidden: likelyHidden || undefined, floor,
       ballCandidates: rankedMeasurements.map((measurement) => ({ point: { ...measurement.point }, confidence: measurement.confidence,
         source: measurement.source as "detected" | "color" | "motion", detectorId: measurement.detectorId,
         apparentSize: measurement.apparentSize, appearanceConfidence: measurement.appearanceConfidence,
@@ -359,11 +486,15 @@ export default function AITracker() {
       leftWristWorld: landmark(worldPoints, 15), rightWristWorld: landmark(worldPoints, 16),
       leftHipWorld: landmark(worldPoints, 23), rightHipWorld: landmark(worldPoints, 24),
       leftKneeWorld: landmark(worldPoints, 25), rightKneeWorld: landmark(worldPoints, 26) };
-    return { observation, points, modelPass };
+    return { observation, points: crop ? points : [], modelPass, markerTime };
   }
 
   function stopLiveCamera(message = "Camera stopped.") {
     liveActiveRef.current = false;
+    stopReaderRef.current?.();
+    displayRef.current = null;
+    displayMarkerRef.current = null;
+    stopReaderRef.current = null;
     if (liveFrameRef.current !== null) cancelAnimationFrame(liveFrameRef.current);
     liveFrameRef.current = null;
     const video = videoRef.current;
@@ -378,6 +509,7 @@ export default function AITracker() {
   function pointFromPreview(event: ReactPointerEvent<HTMLDivElement>, mirrored: boolean) {
     if (!videoRef.current) return null;
     const video = videoRef.current; const rect = event.currentTarget.getBoundingClientRect();
+    if (!video.videoWidth || !video.videoHeight || !rect.width || !rect.height) return null;
     const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
     const renderedWidth = video.videoWidth * scale; const renderedHeight = video.videoHeight * scale;
     const offsetX = (rect.width - renderedWidth) / 2; const offsetY = (rect.height - renderedHeight) / 2;
@@ -412,8 +544,23 @@ export default function AITracker() {
     if (mode !== "live" || !live || !videoRef.current) return;
     const point = pointFromPreview(event, true); if (!point) return;
     const timeMs = Math.max(0, performance.now() - liveStartedRef.current);
+    const video = videoRef.current;
+    // Read the current, unmirrored image, not the previous inference frame.
+    const sample = colorCanvasRef.current ??= document.createElement("canvas");
+    sample.width = 320;
+    sample.height = Math.max(1, Math.round(320 * video.videoHeight / video.videoWidth));
+    const context = sample.getContext("2d", { willReadFrequently: true });
+    appearanceRef.current.reset();
+    let matched = false;
+    if (context && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      context.drawImage(video, 0, 0, sample.width, sample.height);
+      const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
+      matched = appearanceRef.current.sampleTap(pixels, sample.width, sample.height, timeMs, point);
+    }
     onlineBallTrackerRef.current.seed(timeMs, point); previousBallRef.current = point;
-    setTracking((current) => ({ ...current, ball: 0.8 })); setStatus("Ball locked. Continue dribbling.");
+    pendingBallRef.current = undefined; previewRef.current = null; displayRef.current = null;
+    displayMarkerRef.current = null;
+    setStatus(matched ? "Ball appearance sampled. Continue dribbling." : "Position noted. Keep the whole ball in view.");
   }
 
   function updateBallDrag(event: ReactPointerEvent<HTMLDivElement>) {
@@ -461,13 +608,28 @@ export default function AITracker() {
         if (video.srcObject === stream) stopLiveCamera("Camera disconnected. Start the camera to reconnect.");
       }, { once: true });
       liveStartedRef.current = performance.now(); lastInferenceRef.current = 0; lastMetricsRenderRef.current = 0;
+      appearanceRef.current.reset();
+      previewRef.current = null; previewSamplesRef.current = []; pendingBallRef.current = undefined;
       sessionRef.current = new LiveSession(); liveSessionObservationsRef.current = []; emittedRef.current = []; previousBallRef.current = null; previousFramePixelsRef.current = null; olderFramePixelsRef.current = null; onlineBallTrackerRef.current.reset();
       ballModelPassSchedulerRef.current.reset();
-      liveMetricsRef.current = { samples: 0, measuredBallSamples: 0, trackedBallSamples: 0, lastTimeMs: 0, maximumGapMs: 0,
+      liveMetricsRef.current = { samples: 0, timestampedSamples: 0, measuredBallSamples: 0, trackedBallSamples: 0, lastTimeMs: 0, maximumGapMs: 0,
         totalInferenceMs: 0, maximumInferenceMs: 0, primaryPasses: 0, focusPasses: 0, skippedModelPasses: 0 }; setTracking(EMPTY_TRACKING);
       setLiveEvents([]); setRepetitions({}); setLive(true); setVideoReady(true);
       setStatus("Live tracking active. Keep one player and one ball in frame.");
       liveActiveRef.current = true;
+      const clock = new LiveFrameClock();
+      triedPreviewReaderRef.current = false;
+      readerActivityRef.current = performance.now();
+      stopReaderRef.current = readLiveFrames(stream.getVideoTracks()[0], (source) => {
+        if (!liveActiveRef.current || video.srcObject !== stream || video.paused || document.hidden ||
+            source.displayWidth !== video.videoWidth || source.displayHeight !== video.videoHeight) return;
+        const sample = clock.next(source.timestamp, performance.now() - liveStartedRef.current);
+        if (!sample) return;
+        processLiveFrame({ ...sample, source });
+        // A cold model pass can take longer than the reader timeout.
+        // Only measure time spent waiting for another usable camera frame.
+        readerActivityRef.current = performance.now();
+      });
       scheduleNextLiveFrame();
     } catch (error) {
       console.error("[AI tracker] live camera failed", error);
@@ -477,11 +639,83 @@ export default function AITracker() {
 
   function scheduleNextLiveFrame() {
     if (!liveActiveRef.current || liveFrameRef.current !== null) return;
-    liveFrameRef.current = requestAnimationFrame(processLiveFrame);
+    liveFrameRef.current = requestAnimationFrame(() => {
+      liveFrameRef.current = null;
+      if (stopReaderRef.current && performance.now() - readerActivityRef.current < 300) {
+        scheduleNextLiveFrame();
+        return;
+      }
+      // Unsupported, failed or stalled reader: resume on the preview element.
+      stopReaderRef.current?.();
+      stopReaderRef.current = null;
+      const video = videoRef.current;
+      if (video && !triedPreviewReaderRef.current) {
+        triedPreviewReaderRef.current = true;
+        const clock = new LiveFrameClock();
+        readerActivityRef.current = performance.now();
+        stopReaderRef.current = readPreviewFrames(video, (timestamp) => {
+          if (!liveActiveRef.current || !video.srcObject || video.paused || document.hidden) return;
+          const sample = clock.next(timestamp, performance.now() - liveStartedRef.current);
+          if (!sample) return;
+          processLiveFrame({ ...sample, source: video });
+          readerActivityRef.current = performance.now();
+        });
+        if (stopReaderRef.current) {
+          scheduleNextLiveFrame();
+          return;
+        }
+      }
+      processLiveFrame();
+    });
   }
 
-  function processLiveFrame(_frameTimestamp: number) {
-    liveFrameRef.current = null;
+  function capturePreview(video: HTMLVideoElement, source?: VideoFrame | HTMLVideoElement, sampleTime?: number) {
+    if (!video.videoWidth || !video.videoHeight) return null;
+    const timeMs = sampleTime ?? Math.round(performance.now() - liveStartedRef.current);
+    // A slow pass followed by a fast one can sample the same preview
+    // frame twice. Don't feed duplicate near-simultaneous readings back.
+    const previous = previewSamplesRef.current.at(-1);
+    if (!source && previous && timeMs - previous.timeMs < 50) return null;
+    const canvas = previewCanvasRef.current ??= document.createElement("canvas");
+    canvas.dataset.ballPreview = "true";
+    const height = Math.round(320 * video.videoHeight / video.videoWidth);
+    if (canvas.width !== 320 || canvas.height !== height) { canvas.width = 320; canvas.height = height; }
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return null;
+    context.drawImage(source ?? video, 0, 0, 320, height);
+    return timeMs;
+  }
+
+  function updatePreviewMarker(video: HTMLVideoElement, timeMs: number, captured?: number | null) {
+    const snapshot = previewRef.current;
+    // A slow model pass can return after 100 ms even though the pixel
+    // sample was captured near the middle of the interval. Check both
+    // source age and display freshness, not just processing completion.
+    if (!snapshot || !snapshot.frame.ballMeasured || !snapshot.frame.playerDetected ||
+        (captured ?? timeMs) - snapshot.frame.timeMs > 100 ||
+        (captured != null && timeMs - captured > 100)) return;
+    previewRef.current = null; // At most one cheap refresh per full pass.
+    const markerTime = captured ?? capturePreview(video);
+    const canvas = previewCanvasRef.current;
+    if (markerTime === null || !canvas) return;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return;
+    const { height } = canvas;
+    const pixels = context.getImageData(0, 0, 320, height).data;
+    const interval = previousPixelsIntervalRef.current;
+    const marker = refreshBallMarker(appearanceRef.current, snapshot.frame, pixels, 320, height, markerTime,
+      previousFramePixelsRef.current, interval >= 20 && interval <= 80 ? olderFramePixelsRef.current : null);
+    previewSamplesRef.current.push({ timeMs: markerTime, ball: marker?.point ?? null });
+    if (!marker) return;
+    pendingBallRef.current = { timeMs: markerTime, point: marker.point, confidence: marker.confidence };
+    if (debugOverlayRef.current && marker.confidence >= 0.2 && marker.apparentSize) {
+      displayMarkerRef.current = { pixels, frame: { ...snapshot.frame, ball: marker.point,
+        timeMs: markerTime, ballMeasurementSize: marker.apparentSize } };
+    }
+    if (debugOverlayRef.current) draw(snapshot.points, marker.point, marker.confidence, [...snapshot.trail, marker.point], marker.source);
+  }
+
+  function processLiveFrame(sample?: { kind: "pose" | "marker"; timeMs: number; source: VideoFrame | HTMLVideoElement }) {
     if (!liveActiveRef.current) return;
     const video = videoRef.current;
     if (!video || !poseRef.current || !objectsRef.current || !video.srcObject) {
@@ -489,17 +723,31 @@ export default function AITracker() {
       return;
     }
     const now = performance.now();
-    if (!video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && now - lastInferenceRef.current >= LIVE_SAMPLE_INTERVAL_MS) {
+    if (sample?.kind === "marker") {
+      if (previewRef.current?.frame.ballMeasured) {
+        const captured = capturePreview(video, sample.source, sample.timeMs);
+        if (captured !== null) updatePreviewMarker(video, Math.round(now - liveStartedRef.current), captured);
+      }
+      return;
+    }
+    if (sample || (!video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && now - lastInferenceRef.current >= LIVE_SAMPLE_INTERVAL_MS)) {
       lastInferenceRef.current = now;
       try {
-        const timeMs = Math.round(now - liveStartedRef.current);
+        const timeMs = sample?.timeMs ?? Math.round(now - liveStartedRef.current);
         const inferenceStarted = performance.now();
-        const { observation, points, modelPass } = inferObservation(video, timeMs, now);
+        const { observation, points, modelPass, markerTime } = inferObservation(video, timeMs, now, sample?.source);
         const inferenceMs = performance.now() - inferenceStarted;
+        ballModelPassSchedulerRef.current.recordDuration(inferenceMs, modelPass);
         const { ball, ballConfidence, poseConfidence } = observation;
+        const intermediate = pendingBallRef.current;
+        pendingBallRef.current = undefined;
+        const previous = liveSessionObservationsRef.current.at(-1);
+        if (intermediate && previous && intermediate.timeMs > previous.timeMs && intermediate.timeMs < timeMs) {
+          observation.intermediateBall = intermediate;
+        }
         // Preserve measurements for export, but keep large pre-association
         // snapshots only in the benchmark workflow and the rolling window.
-        liveSessionObservationsRef.current.push({ ...observation, ballCandidates: undefined });
+        liveSessionObservationsRef.current.push(captureCandidates ? observation : { ...observation, ballCandidates: undefined });
         const { tracked, completed } = sessionRef.current.update(observation);
         if (completed) {
           emittedRef.current.push(completed);
@@ -507,6 +755,7 @@ export default function AITracker() {
           setRepetitions((counts) => ({ ...counts, [completed.move]: (counts[completed.move] ?? 0) + 1 }));
         }
         const metrics = liveMetricsRef.current; const gapMs = metrics.samples ? timeMs - metrics.lastTimeMs : 0;
+        if (sample && sample.source !== video) metrics.timestampedSamples = (metrics.timestampedSamples ?? 0) + 1;
         metrics.samples += 1; metrics.lastTimeMs = timeMs; metrics.maximumGapMs = Math.max(metrics.maximumGapMs, gapMs);
         metrics.totalInferenceMs += inferenceMs; metrics.maximumInferenceMs = Math.max(metrics.maximumInferenceMs, inferenceMs);
         if (modelPass === "primary") metrics.primaryPasses += 1;
@@ -525,10 +774,18 @@ export default function AITracker() {
             primaryPasses: metrics.primaryPasses, focusPasses: metrics.focusPasses, skippedModelPasses: metrics.skippedModelPasses,
             runtimeGate: runtime.gate });
         }
-        const trail = tracked.filter((frame) => timeMs - frame.timeMs < 650);
-        draw(points, ball, ballConfidence, trail.slice(trail.findLastIndex((item) => !item.ball) + 1)
-          .flatMap((item) => item.ball ? [item.ball] : []), observation.ballSource);
+        const path = ballTrajectory(tracked);
+        previewRef.current = { frame: observation, points, trail: path };
+        displayRef.current = previewRef.current;
+        displayMarkerRef.current = null;
+        draw(points, ball, ballConfidence, path, observation.ballSource);
+        if (!sample && (markerTime !== null || (inferenceMs >= 32 && inferenceMs < LIVE_SAMPLE_INTERVAL_MS))) {
+          updatePreviewMarker(video, Math.round(performance.now() - liveStartedRef.current), markerTime);
+        }
       } catch (error) { console.error("[AI tracker] live frame failed", error); }
+    } else if (!video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && now - lastInferenceRef.current >= 32) {
+      try { updatePreviewMarker(video, Math.round(now - liveStartedRef.current)); }
+      catch (error) { console.error("[AI tracker] marker refresh failed", error); }
     }
     scheduleNextLiveFrame();
   }
@@ -538,6 +795,7 @@ export default function AITracker() {
     if (!video || !video.src || !videoReady || !Number.isFinite(video.duration)) {
       setStatus("Wait for the selected video to finish loading."); return;
     }
+    appearanceRef.current.reset();
     cancelledRef.current = false; previousBallRef.current = null; previousFramePixelsRef.current = null; olderFramePixelsRef.current = null; onlineBallTrackerRef.current.reset(); ballModelPassSchedulerRef.current.reset(); setRunning(true); setResult(null); setSampling(null); setProgress(0);
     try {
       await initializeModels();
@@ -696,7 +954,7 @@ export default function AITracker() {
     const liveSampling = summarizeSampling(tracked, durationMs, LIVE_SAMPLE_INTERVAL_MS, "live-throttled");
     const runtime = summarizeLiveRuntimeDiagnostics(liveMetricsRef.current, durationMs, LIVE_TARGET_INFERENCE_FPS);
     const payload = JSON.stringify({ schemaVersion: 2, clip: { id: "live-session" }, sampleIntervalMs: LIVE_SAMPLE_INTERVAL_MS,
-      sampling: liveSampling, runtime, observations: tracked, labels: [], ballLabels: [], result: summarizeAnalysis(tracked, emittedRef.current) }, null, 2);
+      sampling: liveSampling, runtime, previewSamples: previewSamplesRef.current, observations: tracked, labels: [], ballLabels: [], result: summarizeAnalysis(tracked, emittedRef.current) }, null, 2);
     const url = URL.createObjectURL(new Blob([payload], { type: "application/json" }));
     const anchor = document.createElement("a"); anchor.href = url; anchor.download = `live-session-${Date.now()}.json`; anchor.click(); URL.revokeObjectURL(url);
   }
@@ -731,7 +989,7 @@ export default function AITracker() {
       {live && !cameraExpanded && <button className="btn-ghost" onClick={() => setCameraExpanded(true)}>Full screen</button>}
       {tracking.samples > 0 && <button className="btn-ghost" onClick={downloadLiveObservations}>Export live observations</button>}
       <label className="flex items-center gap-2 text-sm text-muted"><input type="checkbox" checked={debugOverlay} onChange={(event) => { debugOverlayRef.current = event.target.checked; setDebugOverlay(event.target.checked); }} /> Debug overlay</label>
-      {live && <span className="text-xs text-muted">If tracking is weak, tap the ball once in the preview.</span>}
+      {live && <span className="text-xs text-muted">If tracking is weak, hold the ball still and tap its center once.</span>}
       <p className="text-sm text-muted">{status}</p>
     </div> : <div className="flex flex-wrap items-center gap-3">
       <label className="btn-ghost cursor-pointer">Choose video<input type="file" accept="video/mp4,video/webm,video/quicktime" className="sr-only" disabled={running} onChange={(event) => selectFile(event.target.files?.[0])} /></label>
@@ -751,7 +1009,7 @@ export default function AITracker() {
         }
         setVideoReady(true); setStatus("Video ready to analyze.");
       }} onError={() => { if (mode === "upload") { setVideoReady(false); setStatus("This browser could not decode the selected video."); } }} className={`h-full w-full object-contain ${mode === "live" ? "-scale-x-100" : ""}`} />
-      <canvas ref={canvasRef} className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${mode === "live" ? "-scale-x-100" : ""}`} />
+      <canvas ref={canvasRef} data-tracking-overlay={live && debugOverlay ? "on" : undefined} className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${mode === "live" ? "-scale-x-100" : ""}`} />
       {live && <>
         <div data-testid="tracking-hud" className="pointer-events-none absolute inset-x-3 flex items-start justify-between gap-2 text-white"
           style={{ top: "max(.75rem, env(safe-area-inset-top))" }}>

@@ -9,6 +9,7 @@
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "benchmark": "node --experimental-strip-types scripts/benchmark-moves.ts",
     "validate:moves": "node --experimental-strip-types scripts/evaluate-validation.ts",
+    "validation:camera": "node --experimental-strip-types scripts/evaluate-camera.ts",
     "validation:prepare": "node --experimental-strip-types scripts/prepare-validation.ts",
     "validation:import-mixed": "node --experimental-strip-types scripts/import-mixed-validation.ts",
     "validation:assemble": "node --experimental-strip-types scripts/assemble-validation-manifest.ts",

@@ -16,6 +16,22 @@ export function selectPoseBallCrop(points: Point[], sourceWidth: number, sourceH
   const body = points.filter(visible);
   if (body.length < 6) return null;
 
+  // High landmark visibility alone can describe a "person" folded over
+  // a stationary ball. Require some vertical body extent before padding
+  // the crop. Allow a deep crouch, a missing leg and a cropped lower body.
+  const shoulders = [points[11], points[12]].filter(visible);
+  const knees = [points[25], points[26]].filter(visible);
+  const hips = [points[23], points[24]].filter(visible);
+  const lower = knees.length ? knees : hips;
+  if (!shoulders.length || !lower.length) return null;
+  const meanY = (joints: Point[]) => joints.reduce((sum, joint) => sum + joint.y, 0) / joints.length;
+  const meanX = (joints: Point[]) => joints.reduce((sum, joint) => sum + joint.x, 0) / joints.length;
+  const rise = meanY(lower) - meanY(shoulders);
+  const run = Math.abs(meanX(lower) - meanX(shoulders)) * sourceWidth / sourceHeight;
+  // A sideways line on a tilting court may have enough vertical span
+  // but cannot be a standing or crouching dribbler. Compare in pixels.
+  if (rise < (knees.length ? 0.04 : 0.02) || rise < run * 0.4) return null;
+
   const xs = body.map((point) => point.x * sourceWidth);
   const ys = body.map((point) => point.y * sourceHeight);
   const minimumX = Math.min(...xs); const maximumX = Math.max(...xs);

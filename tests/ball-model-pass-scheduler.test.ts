@@ -13,6 +13,26 @@ test("ball model scheduler runs at most one pass and alternates after misses", (
   assert.deepEqual(passes, ["primary", "focus", "primary"]);
 });
 
+test("only a slow model pass with no pending focus retry can be followed by a deferral", () => {
+  const scheduler = new BallModelPassScheduler();
+  assert.equal(scheduler.canDefer(), false);
+  scheduler.record("primary", true);
+  scheduler.recordDuration(60, "primary");
+  assert.equal(scheduler.canDefer(), false);
+  scheduler.recordDuration(80, "primary");
+  assert.ok(scheduler.canDefer());
+  scheduler.record("skip", false);
+  scheduler.recordDuration(80, "skip");
+  assert.equal(scheduler.canDefer(), false);
+  scheduler.record("primary", false);
+  scheduler.recordDuration(80, "primary");
+  assert.equal(scheduler.canDefer(), false);
+  scheduler.record("focus", true);
+  scheduler.recordDuration(80, "focus");
+  scheduler.reset();
+  assert.equal(scheduler.canDefer(), false);
+});
+
 test("ball model scheduler returns to primary after a measurement", () => {
   const scheduler = new BallModelPassScheduler();
   scheduler.record(scheduler.select(true, true), false);

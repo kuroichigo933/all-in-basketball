@@ -2,6 +2,7 @@ import type { ExpectedMove, EvaluationMetrics } from "./evaluate.ts";
 import type { AnalysisSummary, MoveName, MotionObservation, Point } from "./types.ts";
 import type { SamplingDiagnostics } from "./sampling.ts";
 import type { BallIdentityEvaluationLabel } from "./evaluateBall.ts";
+import { isPatchDetector } from "./patchDetector.ts";
 
 export const ALL_MOVE_NAMES: MoveName[] = ["crossover", "between-the-legs", "behind-the-back", "hesitation", "in-and-out"];
 export const CONTROLLED_MOVE_NAMES: MoveName[] = ["behind-the-back", "between-the-legs"];
@@ -30,6 +31,7 @@ export type ValidationManifest = { schemaVersion: 2; toleranceMs?: number; clips
 export type AnalysisExport = {
   schemaVersion: 2; clip?: Omit<ValidationClip, "observations" | "expected">;
   sampleIntervalMs: number; observations: MotionObservation[]; labels: ExpectedMove[];
+  previewSamples?: import("./previewMarker.ts").PreviewSample[];
   ballLabels?: BallIdentityEvaluationLabel[]; result: AnalysisSummary | null; sampling?: SamplingDiagnostics;
 };
 export type GateResult = { status: "pass" | "fail" | "blocked"; reason: string };
@@ -163,6 +165,31 @@ export function validateAnalysisExport(value: unknown, expectedClipId?: string):
       !Number.isFinite(observation.ballConfidence) || observation.ballConfidence < 0 || observation.ballConfidence > 1) {
       throw new Error(`Invalid or out-of-order observation ${index + 1} in analysis export.`);
     }
+    const floor = observation.floor;
+    if (floor !== undefined && (!floor || !Number.isFinite(floor.y) || floor.y <= 0 || floor.y > 1 ||
+        !Number.isFinite(floor.aspect) || floor.aspect <= 0)) {
+      throw new Error("Invalid floor geometry.");
+    }
+    const box = observation.acquisitionBox;
+    if (box !== undefined && (!box || !index || box.timeMs !== previousTimeMs ||
+      !observation.ballMeasured || !observation.ball || analysis.observations[index - 1].ball ||
+      !Number.isFinite(box.size) || box.size < 0.035 || box.size > 0.14 ||
+      !Number.isFinite(box.confidence) || box.confidence < 0 || box.confidence > 1 ||
+      typeof box.detectorId !== "string" || !box.detectorId.trim() || isPatchDetector(box.detectorId) ||
+      !box.point || !validWorldPoint(box.point) || box.point.x < 0 || box.point.x > 1 ||
+      box.point.y < 0 || box.point.y > 1)) throw new Error("Invalid acquisition box.");
+    const intermediate = observation.intermediateBall;
+    if (intermediate !== undefined && (!index || !intermediate || !Number.isFinite(intermediate.timeMs) ||
+      intermediate.timeMs <= previousTimeMs || intermediate.timeMs >= observation.timeMs ||
+      !Number.isFinite(intermediate.confidence) || intermediate.confidence < 0 || intermediate.confidence > 1 ||
+      !intermediate.point || !validWorldPoint(intermediate.point) ||
+      intermediate.point.x < 0 || intermediate.point.x > 1 || intermediate.point.y < 0 || intermediate.point.y > 1)) {
+      throw new Error("Invalid intermediate ball reading.");
+    }
+    if (observation.ballLikelyHidden !== undefined &&
+      (typeof observation.ballLikelyHidden !== "boolean" || (observation.ballLikelyHidden && observation.ballMeasured))) {
+      throw new Error("Invalid ball occlusion state.");
+    }
     if (observation.ball && (!Number.isFinite(observation.ball.x) || !Number.isFinite(observation.ball.y) ||
       observation.ball.x < 0 || observation.ball.x > 1 || observation.ball.y < 0 || observation.ball.y > 1)) {
       throw new Error(`Invalid normalized ball position in observation ${index + 1}.`);
@@ -174,6 +201,18 @@ export function validateAnalysisExport(value: unknown, expectedClipId?: string):
       }
     }
     previousTimeMs = observation.timeMs;
+  }
+  if (analysis.previewSamples !== undefined) {
+    if (!Array.isArray(analysis.previewSamples)) throw new Error("Invalid preview samples.");
+    let previous = -1;
+    for (const sample of analysis.previewSamples) {
+      if (!sample || !Number.isFinite(sample.timeMs) || sample.timeMs <= previous || sample.timeMs < 0 ||
+          (sample.ball !== null && (!sample.ball || !validWorldPoint(sample.ball) ||
+            sample.ball.x < 0 || sample.ball.x > 1 || sample.ball.y < 0 || sample.ball.y > 1))) {
+        throw new Error("Invalid marker refresh.");
+      }
+      previous = sample.timeMs;
+    }
   }
   return analysis as AnalysisExport;
 }
