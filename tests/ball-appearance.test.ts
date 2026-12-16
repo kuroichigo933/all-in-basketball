@@ -131,6 +131,21 @@ test("learns the current ball instead of assuming orange and yields to a full ob
   }
 });
 
+test("display can follow a small visible fragment without training or reviving a stale reference", () => {
+  const rgb = [155, 65, 10], ref = learn(rgb);
+  const image = new Uint8ClampedArray(100 * 100 * 4).fill(190);
+  for (let y = 49; y <= 50; y++) for (let x = 40; x < 43; x++) image.set(rgb, 4 * (100 * y + x));
+  const bounds = { left: 0, top: 0, right: 1, bottom: 1 };
+  const before = JSON.stringify(ref);
+  assert.equal(ref.displayMatches(image, 100, 100, bounds).length, 0);
+  const match = ref.displayMatch(image, 100, 100, 270, bounds, box.point);
+  assert.ok(match && Math.abs(match.point.x - 0.41) < 0.03);
+  assert.equal(ref.displayMatch(image, 100, 100, 601, bounds, box.point), undefined);
+  assert.equal(ref.displayMatch(image, 100, 100, 270, bounds, { x: 0.8, y: 0.5 }), undefined);
+  assert.equal(ref.displayMatch(image, 80, 125, 270, bounds, box.point), undefined);
+  assert.equal(JSON.stringify(ref), before);
+});
+
 test("a deferred pass needs fresh model support and strong local contrast on the current frame", () => {
   const rgb = [155, 65, 10];
   const ref = learn(rgb), frame = pixels(39, rgb);

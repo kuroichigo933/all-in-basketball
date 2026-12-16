@@ -178,9 +178,26 @@ export class BallAppearance {
       const diameter = match.apparentSize * Math.sqrt(width * height);
       if (Math.abs(match.point.x - previous.x) * width > 2.25 * diameter) candidates.pop();
     }
+    if (candidates.length || !previous || boxes.some(isFullBox)) return { candidates, likelyHidden: false };
+    return this.partialDisk(rgba, width, height, timeMs, bounds, previous, motion, hips);
+  }
+
+  // Share fragment matching with the display without calling find(), which
+  // mutates the reference clock and resting-disk state. Never supply motion
+  // evidence for pixels that have not gone through a detector pass.
+  displayMatch(rgba: Uint8ClampedArray, width: number, height: number, timeMs: number,
+    bounds: NormalizedBounds, previous: Point) {
+    const [match] = this.displayMatches(rgba, width, height, bounds);
+    if (match?.confidence >= 0.18) return match;
+    return this.partialDisk(rgba, width, height, timeMs, bounds, previous, []).candidates[0];
+  }
+
+  private partialDisk(rgba: Uint8ClampedArray, width: number, height: number, timeMs: number,
+    bounds: NormalizedBounds, previous: Point, motion: readonly Point[], hips?: readonly [Point, Point]) {
+    const candidates: BallMeasurement[] = [];
     const fallback = { candidates, likelyHidden: false };
-    if (candidates.length || !previous || this.anchors.length < 3 || timeMs - this.lastAnchor > 400 ||
-      rgba.length !== width * height * 4 || boxes.some(isFullBox)) return fallback;
+    if (this.anchors.length < 3 || timeMs < this.lastAnchor || timeMs - this.lastAnchor > 400 ||
+        width !== this.frameWidth || height !== this.frameHeight || rgba.length !== width * height * 4) return fallback;
 
     const { red, blue, light, size } = this.reference();
     const chroma = Math.hypot(red, blue);

@@ -15,10 +15,10 @@ export function alignDisplayMarker(reference: BallAppearance, frame: MotionObser
       ageMs < 0 || ageMs > 130 || pixels.length !== width * height * 4) return;
   const diameter = size * Math.sqrt(width * height);
   const pad = Math.min(100, 3.5 * diameter);
-  let [match] = reference.displayMatches(pixels, width, height, {
+  let match = reference.displayMatch(pixels, width, height, frame.timeMs + ageMs, {
     left: ball.x - pad / width, right: ball.x + pad / width,
     top: ball.y - pad / height, bottom: ball.y + pad / height,
-  });
+  }, ball);
   if ((!match || match.confidence < 0.18) && previous?.length === pixels.length &&
       diameter >= 16) {
     const neutral = reference.canUseTemporalPatches(frame.timeMs);
